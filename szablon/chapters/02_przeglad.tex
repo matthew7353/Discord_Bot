@@ -1,0 +1,256 @@
+\chapter{Przegląd rozwiązań i~wykorzystanych technologii}
+\label{chap:przeglad}
+
+% UWAGA: we wzorze promotora ten rozdział nazywa się "Wprowadzenie".
+% Tytuł zmieniono, bo pierwsza sekcja wstępu ma już nazwę "Wprowadzenie".
+
+
+\section{Narzędzia do transkrypcji i~notowania spotkań}
+\label{sec:przeglad:narzedzia}
+
+% TODO: sprawdź aktualność opisów i ofert (stan na dzień pisania pracy)
+% oraz daty dostępu w bibliografii.
+
+Automatyczne tworzenie notatek ze spotkań stało się w~ostatnich latach
+standardową funkcją komunikatorów biznesowych. Microsoft Teams~\cite{MsTeams}
+pozwala tworzyć transkrypcję spotkania, a~w~ramach płatnych licencji
+generować także jego podsumowanie z~użyciem asystenta Copilot. Podobne
+możliwości oferują Zoom z~asystentem AI Companion~\cite{ZoomAICompanion} oraz
+Google Meet z~funkcją tworzenia notatek przez model Gemini~\cite{GoogleMeet}.
+Wszystkie te funkcje są jednak dostępne wyłącznie dla spotkań prowadzonych
+na danej platformie i~zwykle wymagają wykupienia odpowiedniego planu.
+
+Drugą grupę stanowią niezależne usługi, takie jak Otter.ai~\cite{Otter} czy
+Fireflies.ai~\cite{Fireflies}. Ich asystent dołącza do spotkania jako
+dodatkowy uczestnik, nagrywa rozmowę, a~po jej zakończeniu udostępnia
+transkrypcję, podsumowanie i~listę ustaleń. Usługi te integrują się
+z~popularnymi platformami do wideokonferencji, takimi jak Zoom, Microsoft
+Teams i~Google Meet, ale nie obsługują kanałów głosowych Discorda. Nagrania
+są przy tym przetwarzane na serwerach dostawcy, więc użytkownik nie ma
+wpływu na to, gdzie trafiają dane z~rozmowy.
+
+Podsumowania generowane przez opisane narzędzia są projektowane z~myślą
+o~spotkaniach biznesowych. Ich typowy wynik to lista omówionych tematów,
+podjętych decyzji i~zadań do wykonania. Notatki z~sesji gry fabularnej
+wymagają innej struktury: chronologicznego opisu wydarzeń, listy postaci,
+miejsc i~przedmiotów, które pojawiły się w~fabule, oraz wątków pozostawionych
+na kolejną sesję. Wymagają też rozpoznania, kto jest prowadzącym, a~kto
+graczem, oraz przypisania wypowiedzi do postaci, a~nie tylko do nazw
+użytkowników.
+
+\section{Nagrywanie rozmów na platformie Discord}
+\label{sec:przeglad:discord}
+
+% TODO: zweryfikuj aktualny stan dokumentacji Discord API dot. odbierania
+% dźwięku przez boty.
+
+Discord nie udostępnia wbudowanej funkcji nagrywania rozmów na kanałach
+głosowych. Lukę tę wypełniają boty, czyli aplikacje działające na serwerze
+jak dodatkowi użytkownicy, które mogą dołączyć do kanału głosowego i~odbierać
+przesyłany na nim dźwięk. Najbardziej znanym przykładem jest bot
+Craig~\cite{Craig}, który nagrywa każdego uczestnika rozmowy na osobnej
+ścieżce i~po zakończeniu nagrania udostępnia pliki do pobrania. Rozwiązanie
+to dobrze sprawdza się przy nagrywaniu rozmów, ale nie tworzy transkrypcji
+ani notatek, więc dalsza obróbka nagrań pozostaje po stronie użytkownika.
+
+Nagrywanie osobnej ścieżki dla każdego uczestnika ma istotne znaczenie dla
+dalszego przetwarzania. Pozwala jednoznacznie przypisać każdą wypowiedź do
+mówcy bez stosowania algorytmów rozpoznawania mówców
+(ang.~\textit{speaker diarization}), które przy wielu osobach mówiących
+jednocześnie często się mylą. Z~tego powodu zdecydowano się na to samo
+podejście w~bocie zaimplementowanym w~ramach niniejszej pracy.
+
+Odbieranie dźwięku przez boty nie jest przy tym oficjalnie wspieranym
+elementem interfejsu programistycznego Discorda. Biblioteki takie jak
+\texttt{@discordjs/voice} udostępniają tę funkcję, ale jej działanie może się
+zmienić wraz z~aktualizacjami platformy. Jest to ograniczenie, które należy
+uwzględnić przy projektowaniu systemu opartego na nagrywaniu rozmów.
+
+\section{Modele automatycznego rozpoznawania mowy}
+\label{sec:przeglad:asr}
+
+Automatyczne rozpoznawanie mowy (\acs{asr}) polega na zamianie nagrania
+dźwiękowego na tekst. Przez wiele lat systemy tego typu składały się
+z~kilku osobno trenowanych elementów, m.in. modelu akustycznego i~modelu
+języka, a~ich przygotowanie dla nowego języka wymagało dużych, starannie
+opisanych zbiorów nagrań. Współczesne modele oparte na sieciach neuronowych
+realizują całe zadanie jednym modelem, który na wejściu otrzymuje dźwięk,
+a~na wyjściu zwraca gotowy tekst.
+
+Przykładem takiego podejścia jest model Whisper opracowany przez firmę
+OpenAI~\cite{Whisper}. Wykorzystuje on architekturę transformera typu
+enkoder--dekoder. Nagranie jest dzielone na 30-sekundowe fragmenty,
+przekształcane do postaci spektrogramu w~skali melowej i~przekazywane do
+enkodera, a~dekoder generuje na tej podstawie kolejne fragmenty tekstu.
+Oryginalne modele wytrenowano na 680~tysiącach godzin nagrań zebranych
+z~internetu wraz z~towarzyszącymi im transkrypcjami. Dane te nie były
+ręcznie weryfikowane, ale ich ilość i~różnorodność sprawiły, że model dobrze
+radzi sobie z~szumem, różnymi akcentami i~słabą jakością nagrań. Whisper jest
+modelem wielojęzycznym. Poza transkrypcją potrafi rozpoznać język nagrania
+i~przetłumaczyć wypowiedź na język angielski, a~każdy rozpoznany fragment
+tekstu opatruje znacznikami czasu.
+
+Model jest udostępniony na otwartej licencji w~kilku rozmiarach, które różnią
+się liczbą parametrów, dokładnością i~wymaganiami
+sprzętowymi~\cite{WhisperRepo}. Zestawiono je w~\cref{tab:whisper}.
+Najnowsza wersja największego modelu, \texttt{large-v3}, ma tę samą
+architekturę co wcześniejsze wersje, ale została wytrenowana na znacznie
+większym zbiorze danych, obejmującym ok.~1~miliona godzin nagrań opisanych
+w~sposób słabo nadzorowany oraz ok.~4~milionów godzin nagrań opisanych
+automatycznie przez model \texttt{large-v2}.
+
+\begin{table}[htbp]
+  \caption{Rozmiary modeli Whisper i~ich przybliżone zapotrzebowanie na
+           pamięć karty graficznej (na podstawie~\cite{WhisperRepo})}
+  \centering
+  \begin{tabular}{|l|r|r|}
+    \hline
+    \textbf{Model} & \textbf{Liczba parametrów} & \textbf{Pamięć \acs{gpu}} \\
+    \hline
+    \texttt{tiny}   & 39~mln   & ok.~1~GB \\
+    \texttt{base}   & 74~mln   & ok.~1~GB \\
+    \texttt{small}  & 244~mln  & ok.~2~GB \\
+    \texttt{medium} & 769~mln  & ok.~5~GB \\
+    \texttt{large}  & 1550~mln & ok.~10~GB \\
+    \hline
+  \end{tabular}
+  \label{tab:whisper}
+\end{table}
+
+Większe modele dają wyraźnie lepsze wyniki dla języków innych niż angielski,
+w~tym dla języka polskiego, ale wymagają karty graficznej z~odpowiednią
+ilością pamięci. Na procesorze ogólnego przeznaczenia transkrypcja
+kilkugodzinnego nagrania modelem \texttt{large} trwałaby wielokrotnie dłużej
+niż samo nagranie. Właśnie te wymagania sprzętowe w~dużej mierze zdecydowały
+o~architekturze systemu opisanej w~dalszej części pracy.
+
+Alternatywą dla samodzielnie uruchamianego modelu są komercyjne usługi
+rozpoznawania mowy dostępne w~chmurze, takie jak Azure AI
+Speech~\cite{AzureSpeech}. Nie wymagają one własnej infrastruktury, ale są
+rozliczane za każdą minutę przetworzonego nagrania, a~dane z~rozmowy trafiają
+do zewnętrznej usługi. W~niniejszej pracy wybrano model Whisper, ponieważ
+jest bezpłatny, obsługuje język polski, zwraca znaczniki czasu potrzebne do
+połączenia wypowiedzi wielu uczestników w~jeden dialog i~może działać
+w~całości na infrastrukturze kontrolowanej przez autora.
+
+% TODO: jeśli masz własne pomiary (np. jakość transkrypcji modeli medium
+% i large-v3 na nagraniach z sesji), odwołaj się tu do rozdziału z testami.
+
+\section{Duże modele językowe}
+\label{sec:przeglad:llm}
+
+Duże modele językowe (\acs{llm}) to sieci neuronowe wytrenowane na bardzo
+dużych zbiorach tekstu do przewidywania kolejnego fragmentu tekstu, czyli
+tzw.~tokenu, na podstawie fragmentów poprzedzających. Współczesne modele
+tego typu opierają się na architekturze transformera~\cite{Transformer},
+a~ich rozmiar sięga od kilku do kilkuset miliardów parametrów. Po wstępnym
+treningu modele są dodatkowo dostrajane do wykonywania poleceń, dzięki czemu
+na podstawie opisu zadania w~języku naturalnym potrafią m.in. streszczać
+tekst, wydobywać z~niego informacje czy nadawać mu określoną strukturę.
+
+Ważnym parametrem modelu jest okno kontekstowe, czyli największa liczba
+tokenów, jaką model może przetworzyć jednocześnie, łącznie z~instrukcjami,
+tekstem wejściowym i~generowaną odpowiedzią. Transkrypcja kilkugodzinnej
+rozmowy zawiera dziesiątki tysięcy słów, więc zwykle nie mieści się w~oknie
+kontekstowym modelu w~całości. W~takiej sytuacji stosuje się podejście
+wieloetapowe: tekst dzieli się na fragmenty, każdy z~nich streszcza osobno,
+a~następnie łączy otrzymane streszczenia w~jeden dokument. Drugim istotnym
+ograniczeniem modeli językowych jest skłonność do tzw.~halucynacji, czyli
+generowania informacji, których nie było w~tekście źródłowym. Ryzyko to
+można ograniczyć przez precyzyjne instrukcje i~niską wartość parametru
+temperatury, który odpowiada za losowość generowanego tekstu.
+
+Model językowy, który otrzymuje stałą rolę, instrukcje systemowe i~określony
+format wyniku, a~następnie wykonuje wydzielony etap większego zadania,
+określa się często mianem agenta \acs{ai}. Złożone zadania można w~ten sposób
+podzielić między kilku agentów o~różnych rolach, których pracą kieruje
+nadrzędny moduł decydujący o~kolejności kroków i~przekazujący wyniki
+pomiędzy nimi.
+
+Dostęp do modeli językowych jest możliwy na dwa sposoby. Pierwszy to
+komercyjne usługi udostępniane przez interfejs programistyczny
+(ang.~\textit{Application Programming Interface}, \acs{api}), takie jak
+modele firm OpenAI, Anthropic czy Google. Nie wymagają one własnego sprzętu,
+ale są rozliczane za każdy przetworzony token, a~przetwarzany tekst trafia do
+zewnętrznego dostawcy. Drugi sposób to modele o~otwartych wagach, które można
+uruchomić na własnej infrastrukturze. Przykładem jest rodzina modeli
+Gemma~\cite{Gemma} udostępniana przez Google DeepMind w~kilku rozmiarach.
+
+Do uruchamiania otwartych modeli na własnym sprzęcie służy m.in. serwer
+Ollama~\cite{Ollama}. Pozwala on pobrać wybrany model jednym poleceniem,
+a~następnie korzystać z~niego przez lokalne \acs{api} w~architekturze REST.
+Ollama samodzielnie rozdziela obliczenia pomiędzy kartę graficzną a~procesor:
+jeśli model nie mieści się w~całości w~pamięci \acs{gpu}, część warstw jest
+wykonywana na procesorze, kosztem szybkości działania. Modele w~Ollamie są
+zwykle udostępniane w~wersjach skwantyzowanych, w~których wagi zapisano
+z~mniejszą precyzją, np.~4- lub 8-bitową zamiast 16-bitowej. Kwantyzacja
+kilkukrotnie zmniejsza zapotrzebowanie na pamięć przy niewielkim spadku
+jakości. Przykładowo model \texttt{gemma4:31b}, wykorzystany w~niniejszej
+pracy, ma ok.~31~miliardów parametrów i~w~domyślnej wersji zajmuje
+ok.~20~GB, a~w~wersji 8-bitowej ok.~34~GB.
+
+W~niniejszej pracy wybrano model uruchamiany lokalnie przez Ollamę. Za takim
+wyborem przemawia brak opłat za przetworzone tokeny, co przy wielogodzinnych
+transkrypcjach ma duże znaczenie, oraz to, że treść rozmów nie opuszcza
+infrastruktury kontrolowanej przez autora. Ceną tego rozwiązania jest
+konieczność zapewnienia odpowiednio wydajnego sprzętu z~kartą graficzną.
+
+\section{Usługi chmury Microsoft Azure}
+\label{sec:przeglad:azure}
+
+% TODO: sprawdź aktualne nazwy profili GPU, regiony i zasady rozliczeń
+% na stronach dokumentacji Azure.
+
+Microsoft Azure to platforma chmury obliczeniowej oferująca kilkaset usług,
+od maszyn wirtualnych, przez przechowywanie danych, po gotowe usługi
+sztucznej inteligencji. Większość z~nich jest rozliczana według faktycznego
+zużycia, np.~za czas działania zasobu lub ilość przechowywanych danych.
+Poniżej omówiono usługi, które rozważano lub wykorzystano przy realizacji
+systemu.
+
+Podstawową usługą obliczeniową są maszyny wirtualne
+(ang.~\textit{Virtual Machines}, \acs{vm})~\cite{AzureVM}. Użytkownik wybiera
+rozmiar maszyny z~katalogu podzielonego na serie o~różnym przeznaczeniu.
+Maszyny serii~B są przeznaczone do zadań, które przez większość czasu
+wykorzystują niewielką część mocy procesora. W~okresach niskiego obciążenia
+gromadzą one tzw.~kredyty, które pozwalają chwilowo przekroczyć bazową
+wydajność. Są przez to jednymi z~najtańszych maszyn w~ofercie. Maszyny
+serii~D to maszyny ogólnego przeznaczenia o~większej liczbie rdzeni
+i~większej ilości pamięci operacyjnej. Za maszynę wirtualną płaci się przez
+cały czas jej działania, niezależnie od tego, czy wykonuje ona jakąkolwiek
+pracę. Opłaty za moc obliczeniową ustają dopiero po zatrzymaniu maszyny
+i~zwolnieniu jej zasobów (ang.~\textit{deallocation}), choć nadal naliczane
+są opłaty za jej dysk.
+
+Do przechowywania plików służy usługa Azure Blob Storage~\cite{AzureBlob}.
+Dane są w~niej zapisywane jako obiekty (ang.~\textit{blobs}) w~kontenerach
+należących do konta magazynu. Nazwy obiektów mogą zawierać ukośniki, co
+pozwala odwzorować strukturę katalogów, np.~osobny katalog dla każdej sesji.
+Opłaty zależą od ilości przechowywanych danych oraz liczby wykonanych
+operacji. Ponieważ do usługi można się odwołać z~dowolnego miejsca w~sieci
+za pomocą \acs{api} lub bibliotek dla różnych języków programowania, nadaje
+się ona do wymiany danych pomiędzy niezależnymi komponentami systemu.
+
+Usługa Azure Container Apps pozwala uruchamiać aplikacje zapisane jako obrazy
+kontenerów bez zarządzania maszynami, na których działają. Obraz kontenera
+zawiera aplikację wraz ze wszystkimi zależnościami i~jest pobierany
+z~rejestru obrazów, np.~Docker Hub. Szczególnym rodzajem zasobu w~tej usłudze
+są zadania (ang.~\textit{jobs})~\cite{AzureContainerAppsJobs}. W~odróżnieniu
+od zwykłych aplikacji zadanie nie działa stale, lecz jest uruchamiane ręcznie,
+według harmonogramu lub w~reakcji na zdarzenie, wykonuje swoją pracę
+i~kończy działanie. Wybrane regiony udostępniają także bezserwerowe karty
+graficzne~\cite{AzureServerlessGPU}, np.~profil z~kartą NVIDIA T4 i~16~GB
+pamięci. Opłaty są naliczane wyłącznie za czas, w~którym zadanie faktycznie
+działa, więc przy nieregularnym obciążeniu rozwiązanie to może być znacznie
+tańsze od stale działającej maszyny wirtualnej z~kartą graficzną.
+
+Zasoby w~chmurze Azure są tworzone i~zarządzane za pośrednictwem warstwy
+Azure Resource Manager, która udostępnia jednolite \acs{api} m.in. do
+uruchamiania zadań i~sprawdzania ich stanu. Każde takie wywołanie wymaga
+uwierzytelnienia. Aby nie przechowywać haseł ani kluczy w~kodzie aplikacji,
+zasobom Azure można przypisać tożsamość zarządzaną
+(ang.~\textit{Managed Identity})~\cite{ManagedIdentity}. Jest to tożsamość
+w~usłudze Microsoft Entra ID, powiązana z~konkretnym zasobem, np.~maszyną
+wirtualną, której nadaje się uprawnienia do wybranych zasobów za pomocą ról.
+Aplikacja działająca na takiej maszynie otrzymuje token dostępu automatycznie,
+bez potrzeby przechowywania jakichkolwiek sekretów.
