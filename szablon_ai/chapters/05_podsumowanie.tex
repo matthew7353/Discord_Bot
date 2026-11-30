@@ -1,0 +1,91 @@
+\chapter{Podsumowanie}
+\label{chap:podsumowanie}
+
+% UWAGA: szkic. Ocena realizacji celów wymaga uzupełnienia wynikami
+% z rozdziału 4 (miejsca oznaczone TODO).
+
+%=====================================================================
+\section{Ocena realizacji celu pracy}
+\label{sec:pods:cel}
+
+Celem pracy było zaprojektowanie i~implementacja rozproszonego systemu, który
+automatycznie tworzy notatki ze spotkań prowadzonych na kanałach głosowych
+platformy Discord. Cel ten został zrealizowany. Powstał system, który na
+komendę użytkownika nagrywa rozmowę, tworzy jej transkrypcję z~podziałem na
+mówców, generuje na jej podstawie notatki o~ustalonej strukturze
+i~publikuje je na kanale tekstowym. Użytkownik nie musi niczego instalować
+ani konfigurować, a~obsługa systemu ogranicza się do dwóch komend.
+
+Zrealizowano również wszystkie cele szczegółowe. Zaimplementowano bota
+nagrywającego osobną ścieżkę dla każdego uczestnika, mechanizm wymiany
+danych i~śledzenia stanu sesji oparty na Azure Blob Storage, moduł
+transkrypcji wykorzystujący model Whisper \texttt{large-v3} oraz moduł
+generowania notatek, w~którym dwóch agentów \acs{ai} korzystających z~modelu
+\texttt{gemma4:31b} dzieli pracę na streszczanie fragmentów i~redagowanie
+notatek końcowych. Część przetwarzającą wdrożono jako zadanie Azure Container
+Apps uruchamiane na bezserwerowym \acs{gpu} tylko na czas przetwarzania,
+a~bot uruchamia je i~monitoruje automatycznie.
+
+% TODO: dodaj 2-3 zdania z najważniejszymi liczbami z rozdziału 4:
+% średni WER, średnia ocena notatek, czas i koszt przetworzenia sesji.
+
+Istotną częścią pracy okazał się dobór infrastruktury. Pierwotny wariant,
+oparty na maszynie wirtualnej bez karty graficznej, działał poprawnie, ale
+wymagał kompromisów w~jakości transkrypcji i~przesyłania transkrypcji do
+zewnętrznej usługi. Przeniesienie przetwarzania do bezserwerowego zadania
+z~kartą graficzną pozwoliło wykorzystać większe modele i~przetwarzać
+wszystkie dane wyłącznie w~ramach własnej subskrypcji Azure, przy
+zachowaniu opłat naliczanych tylko za faktyczny czas obliczeń.
+
+%=====================================================================
+\section{Ograniczenia rozwiązania}
+\label{sec:pods:ograniczenia}
+
+Zaproponowane rozwiązanie ma kilka ograniczeń:
+\begin{itemize}
+  \item Odbieranie dźwięku przez boty nie jest oficjalnie wspieraną funkcją
+        Discorda, więc zmiany po stronie platformy mogą wymagać aktualizacji
+        bibliotek, a~w~skrajnym przypadku uniemożliwić nagrywanie.
+  \item Bot obsługuje jedną sesję w~danym momencie. Jednoczesne nagrywanie
+        na kilku serwerach wymagałoby przechowywania stanu osobno dla każdego
+        z~nich.
+  \item Przypisanie nazw użytkowników do postaci jest zapisane bezpośrednio
+        w~kodzie modułu notatek, więc użycie systemu przez inną drużynę
+        wymaga zmiany kodu i~przebudowania obrazu.
+  \item Model językowy nie mieści się w~całości w~pamięci karty T4, przez
+        co generowanie notatek jest najwolniejszym etapem przetwarzania.
+  \item Pierwsze uruchomienie zadania wiąże się z~pobraniem dużego obrazu
+        kontenera, co wydłuża czas oczekiwania na notatki.
+  \item Jakość notatek zależy od jakości transkrypcji. Błędnie rozpoznane
+        nazwy własne mogą zostać powielone w~notatkach.
+  \item Bot sprawdza stan sesji przez cykliczne odpytywanie pliku w~Blob
+        Storage, co przy wielu jednoczesnych sesjach byłoby nieefektywne.
+\end{itemize}
+
+% TODO: dopisz ograniczenia zaobserwowane w testach.
+
+%=====================================================================
+\section{Kierunki dalszego rozwoju}
+\label{sec:pods:rozwoj}
+
+System można rozwijać w~kilku kierunkach. Przypisanie użytkowników do
+postaci mogłoby być konfigurowane bezpośrednio z~poziomu Discorda, np.~za
+pomocą komend ukośnikowych (ang.~\textit{slash commands}), i~przechowywane
+osobno dla każdego serwera. Pozwoliłoby to korzystać z~systemu wielu
+drużynom bez zmian w~kodzie.
+
+Jakość notatek można by poprawić, przekazując modelowi notatki z~poprzednich
+sesji jako kontekst. Model mógłby wtedy rozpoznawać powracające postacie
+i~wątki, a~także poprawiać błędnie rozpoznane nazwy własne na podstawie ich
+wcześniejszych wystąpień. Podobny efekt można osiągnąć, przekazując modelowi
+Whisper listę nazw własnych ze świata gry jako podpowiedź.
+
+Czas przetwarzania można skrócić, stosując zoptymalizowane implementacje
+modelu Whisper lub mniejszy, lepiej skwantyzowany model językowy mieszczący
+się w~całości w~pamięci karty graficznej. Cykliczne odpytywanie pliku stanu
+można zastąpić mechanizmem zdarzeń, np.~kolejką komunikatów, z~której zadanie
+byłoby uruchamiane automatycznie.
+
+Wreszcie system nie jest ograniczony do sesji gier fabularnych. Po zmianie
+instrukcji systemowych agentów mógłby tworzyć notatki z~dowolnych spotkań
+prowadzonych na Discordzie, np.~spotkań zespołów projektowych.

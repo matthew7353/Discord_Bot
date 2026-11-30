@@ -1,0 +1,257 @@
+\chapter{Testy systemu}
+\label{chap:testy}
+
+% UWAGA: rozdział jest szkicem. Wszystkie wyniki w tabelach są do
+% uzupełnienia na podstawie własnych pomiarów -- miejsca oznaczone "--"
+% oraz komentarzami TODO. Nie wpisano żadnych wymyślonych wartości.
+
+W~rozdziale opisano sposób testowania systemu oraz uzyskane wyniki. Testy
+podzielono na cztery grupy: testy funkcjonalne, sprawdzające poprawność
+obsługi sesji w~typowych i~nietypowych sytuacjach, ocenę jakości
+transkrypcji, ocenę jakości notatek oraz pomiary czasu i~kosztów
+przetwarzania.
+
+%=====================================================================
+\section{Środowisko testowe}
+\label{sec:testy:srodowisko}
+
+% TODO: uzupełnij faktyczne parametry (rozmiar VM, region, wersje).
+
+Testy przeprowadzono w~docelowym środowisku produkcyjnym. Bot działał na
+maszynie wirtualnej serii~B, a~część przetwarzająca jako zadanie Azure
+Container Apps na profilu \texttt{Consumption-GPU-NC8as-T4}. Do testów
+wykorzystano serwer Discord utworzony na potrzeby pracy oraz serwer,
+na którym prowadzone są rzeczywiste sesje gry \textit{Dungeons \& Dragons}
+z~udziałem pięciu osób: prowadzącego i~czterech graczy. Wszyscy uczestnicy
+zostali poinformowani o~nagrywaniu i~wyrazili na nie zgodę.
+
+\begin{table}[htbp]
+  \caption{Konfiguracja środowiska testowego}
+  \centering
+  \begin{tabular}{|l|l|}
+    \hline
+    \textbf{Element} & \textbf{Konfiguracja} \\
+    \hline
+    Maszyna wirtualna bota & seria~B, rozmiar: -- \\
+    Region Azure           & -- \\
+    Profil zadania         & \texttt{Consumption-GPU-NC8as-T4} \\
+    Model \acs{asr}        & Whisper \texttt{large-v3} \\
+    Model \acs{llm}        & \texttt{gemma4:31b}, okno kontekstowe 16~384 tokenów \\
+    \hline
+  \end{tabular}
+  \label{tab:testy:srodowisko}
+\end{table}
+
+%=====================================================================
+\section{Testy funkcjonalne}
+\label{sec:testy:funkcjonalne}
+
+Testy funkcjonalne miały na celu sprawdzenie, czy system poprawnie obsługuje
+cały cykl życia sesji oraz sytuacje wyjątkowe, które przewidziano podczas
+implementacji. Każdy scenariusz wykonano ręcznie, obserwując komunikaty bota
+na kanale tekstowym, dzienniki zdarzeń bota i~zadania oraz zawartość
+kontenera w~Blob Storage. Scenariusze i~ich wyniki zestawiono
+w~\cref{tab:testy:scenariusze}.
+
+\begin{table}[htbp]
+  \caption{Scenariusze testów funkcjonalnych}
+  \centering
+  \small
+  \begin{tabular}{|c|p{4.6cm}|p{5.4cm}|c|}
+    \hline
+    \textbf{Nr} & \textbf{Scenariusz} & \textbf{Oczekiwany wynik} & \textbf{Wynik} \\
+    \hline
+    S1 & \texttt{!start} wpisane przez osobę spoza kanału głosowego
+       & bot prosi o~dołączenie do kanału i~nie rozpoczyna sesji & -- \\
+    \hline
+    S2 & pełna sesja z~kilkoma uczestnikami
+       & nagrania w~Blob Storage, stan \texttt{done}, notatki na kanale & -- \\
+    \hline
+    S3 & \texttt{!stop} bez żadnej wypowiedzi
+       & komunikat o~braku nagrań, zadanie nie zostaje uruchomione & -- \\
+    \hline
+    S4 & wypowiedzi z~przerwami krótszymi i~dłuższymi niż 3~s
+       & krótkie przerwy w~jednym pliku, dłuższe tworzą nowy plik & -- \\
+    \hline
+    S5 & kilka osób mówiących jednocześnie
+       & każda wypowiedź przypisana do właściwego mówcy & -- \\
+    \hline
+    S6 & druga sesja zakończona w~trakcie przetwarzania pierwszej
+       & brak drugiego wykonania zadania, obie sesje przetworzone & -- \\
+    \hline
+    S7 & ręczne zatrzymanie zadania w~trakcie transkrypcji
+       & bot uruchamia zadanie ponownie, sesja zostaje dokończona & -- \\
+    \hline
+    S8 & błędny plik nagrania w~sesji
+       & plik pominięty, pozostałe nagrania przetworzone & -- \\
+    \hline
+    S9 & brak dostępu do Blob Storage (błędne dane dostępowe)
+       & stan \texttt{error} lub komunikat o~błędzie, bot działa dalej & -- \\
+    \hline
+  \end{tabular}
+  \label{tab:testy:scenariusze}
+\end{table}
+
+% TODO: wpisz wyniki (np. "zgodny" / "niezgodny") i opisz niżej każdy
+% przypadek, w którym zachowanie odbiegało od oczekiwanego, oraz jak go
+% poprawiono.
+
+Szczególną uwagę poświęcono scenariuszom S6 i~S7, ponieważ dotyczą one
+współpracy dwóch niezależnych części systemu przez plik stanu sesji.
+W~scenariuszu S7 sesja pozostaje w~stanie \texttt{processing}. Przy
+ponownym uruchomieniu orkiestrator traktuje ją jako przerwaną i~wykonuje
+transkrypcję od początku.
+
+%=====================================================================
+\section{Jakość transkrypcji}
+\label{sec:testy:transkrypcja}
+
+Jakość transkrypcji oceniono za pomocą wskaźnika błędów na poziomie słów
+(ang.~\textit{Word Error Rate}, WER), powszechnie stosowanego do oceny
+systemów \acs{asr}~\cite{Whisper}. Wskaźnik ten wyraża się wzorem
+\begin{equation}
+  \mathrm{WER} = \frac{S + D + I}{N},
+  \label{eq:wer}
+\end{equation}
+gdzie $S$, $D$ i~$I$ oznaczają odpowiednio liczbę słów zamienionych, usuniętych
+i~wstawionych w~porównaniu z~transkrypcją wzorcową, a~$N$ to liczba słów
+w~transkrypcji wzorcowej. Niższa wartość oznacza lepszą jakość.
+
+Do oceny wybrano kilka kilkuminutowych fragmentów nagrań z~rzeczywistych
+sesji, dla których autor ręcznie przygotował transkrypcje wzorcowe. Przed
+obliczeniem wskaźnika z~obu tekstów usunięto znaki interpunkcyjne
+i~zamieniono wielkie litery na małe. Porównano modele \texttt{medium}
+(wykorzystywany w~pierwotnym wariancie systemu) oraz \texttt{large-v3}.
+
+\begin{table}[htbp]
+  \caption{Wskaźnik WER dla wybranych fragmentów nagrań}
+  \centering
+  \begin{tabular}{|l|r|r|r|}
+    \hline
+    \textbf{Fragment} & \textbf{Liczba słów} & \textbf{WER \texttt{medium}} & \textbf{WER \texttt{large-v3}} \\
+    \hline
+    F1 & -- & -- & -- \\
+    F2 & -- & -- & -- \\
+    F3 & -- & -- & -- \\
+    \hline
+    \textbf{Średnio} & -- & -- & -- \\
+    \hline
+  \end{tabular}
+  \label{tab:testy:wer}
+\end{table}
+
+% TODO: uzupełnij tabelę. Opisz najczęstsze błędy: imiona postaci
+% i nazwy własne ze świata gry, wtrącenia po angielsku, mowa nakładająca
+% się, szumy i "halucynacje" na krótkich nagraniach.
+
+Niezależnie od wartości wskaźnika WER przeanalizowano typowe błędy
+transkrypcji. Szczególnie trudne dla modelu okazały się nazwy własne ze
+świata gry, takie jak imiona postaci i~nazwy miejsc, które nie występują
+w~danych treningowych.
+
+%=====================================================================
+\section{Jakość notatek}
+\label{sec:testy:notatki}
+
+Jakości notatek nie da się ocenić jednym automatycznym wskaźnikiem, dlatego
+zastosowano ocenę ekspercką. Notatki wygenerowane dla kilku sesji
+przedstawiono prowadzącemu i~graczom, którzy ocenili je w~skali od~1 do~5
+według czterech kryteriów:
+\begin{itemize}
+  \item \textbf{kompletność} -- czy notatki zawierają najważniejsze wydarzenia
+        sesji,
+  \item \textbf{poprawność} -- czy notatki nie zawierają wydarzeń, które nie
+        miały miejsca (halucynacji),
+  \item \textbf{struktura} -- czy notatki mają wymaganą strukturę i~są
+        czytelne,
+  \item \textbf{użyteczność} -- czy notatki pomagają przygotować się do
+        kolejnej sesji.
+\end{itemize}
+
+\begin{table}[htbp]
+  \caption{Średnie oceny notatek (skala 1--5)}
+  \centering
+  \begin{tabular}{|l|c|c|c|c|}
+    \hline
+    \textbf{Sesja} & \textbf{Kompletność} & \textbf{Poprawność} & \textbf{Struktura} & \textbf{Użyteczność} \\
+    \hline
+    Sesja 1 & -- & -- & -- & -- \\
+    Sesja 2 & -- & -- & -- & -- \\
+    Sesja 3 & -- & -- & -- & -- \\
+    \hline
+  \end{tabular}
+  \label{tab:testy:notatki}
+\end{table}
+
+% TODO: uzupełnij oceny, dodaj krótki przykład wygenerowanych notatek
+% (np. w dodatku) i opisz zaobserwowane problemy, np. wpływ zbyt małego
+% okna kontekstowego przed ustawieniem num_ctx=16384, wpływ temperatury.
+
+%=====================================================================
+\section{Czas przetwarzania i~koszty}
+\label{sec:testy:koszty}
+
+Dla każdej przetworzonej sesji zmierzono długość nagrania, czas trwania obu
+faz przetwarzania oraz całkowity czas działania zadania, który obejmuje
+również uruchomienie kontenera i~załadowanie modeli. Czasy odczytano
+z~dziennika zdarzeń zadania oraz z~pól \texttt{created\_at}
+i~\texttt{updated\_at} pliku stanu sesji.
+
+\begin{table}[htbp]
+  \caption{Czas przetwarzania sesji}
+  \centering
+  \begin{tabular}{|l|r|r|r|r|}
+    \hline
+    \textbf{Sesja} & \textbf{Długość nagrania} & \textbf{Transkrypcja} & \textbf{Notatki} & \textbf{Łącznie} \\
+    \hline
+    Sesja 1 & -- & -- & -- & -- \\
+    Sesja 2 & -- & -- & -- & -- \\
+    Sesja 3 & -- & -- & -- & -- \\
+    \hline
+  \end{tabular}
+  \label{tab:testy:czas}
+\end{table}
+
+Koszt przetworzenia jednej sesji wynika głównie z~czasu działania zadania
+na profilu z~kartą graficzną. Koszty przechowywania danych są pomijalnie
+małe, ponieważ nagrania są usuwane po przetworzeniu. Stałym kosztem jest
+natomiast maszyna wirtualna bota, działająca przez cały miesiąc.
+W~\cref{tab:testy:koszty} porównano miesięczny koszt systemu w~obu
+wariantach wdrożenia przy założeniu czterech sesji w~miesiącu.
+
+\begin{table}[htbp]
+  \caption{Szacunkowy miesięczny koszt działania systemu (4~sesje w~miesiącu)}
+  \centering
+  \begin{tabular}{|l|r|r|}
+    \hline
+    \textbf{Składnik} & \textbf{Wariant VM serii D} & \textbf{Wariant Container Apps} \\
+    \hline
+    Maszyna wirtualna bota          & -- & -- \\
+    Przetwarzanie                   & -- & -- \\
+    Blob Storage                    & -- & -- \\
+    \hline
+    \textbf{Razem}                  & -- & -- \\
+    \hline
+  \end{tabular}
+  \label{tab:testy:koszty}
+\end{table}
+
+% TODO: uzupełnij na podstawie Azure Cost Management lub cennika Azure
+% (podaj datę i region cennika).
+
+%=====================================================================
+\section{Wnioski z~testów}
+\label{sec:testy:wnioski}
+
+% TODO: napisz po uzupełnieniu wyników. Proponowane punkty:
+%  - czy wszystkie scenariusze funkcjonalne zakończyły się zgodnie
+%    z oczekiwaniami,
+%  - jak duża jest poprawa WER między medium a large-v3,
+%  - czy notatki są użyteczne mimo błędów transkrypcji,
+%  - ile kosztuje i trwa przetworzenie typowej sesji,
+%  - które etapy są najwolniejsze (prawdopodobnie generowanie notatek
+%    z modelem częściowo działającym na CPU).
+
+Przeprowadzone testy pozwalają ocenić system zarówno pod względem
+poprawności działania, jak i~jakości wyników oraz kosztów. Ich wyniki
+podsumowano w~\cref{chap:podsumowanie}.

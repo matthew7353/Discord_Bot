@@ -1,0 +1,952 @@
+\chapter{Implementacja systemu}
+\label{chap:implementacja}
+
+% UWAGA: ten rozdział to szkic-punkt odniesienia. Listingi są skrócone
+% i oczyszczone ze znaków, których pdflatex nie obsługuje w listingach
+% (emoji, strzałki, półpauzy). Pełny kod znajduje się w repozytorium.
+
+W~rozdziale przedstawiono implementację systemu. Najpierw opisano jego
+architekturę oraz wykorzystane narzędzia, a~następnie kolejne komponenty:
+bota nagrywającego rozmowy, sposób przechowywania danych i~śledzenia stanu
+sesji, moduły transkrypcji i~generowania notatek oraz moduł orkiestrujący ich
+pracę. W~końcowej części omówiono dwa warianty wdrożenia części
+przetwarzającej: pierwotny, oparty na maszynie wirtualnej, oraz docelowy,
+oparty na zadaniu Azure Container Apps uruchamianym na bezserwerowym \acs{gpu}.
+
+%=====================================================================
+\section{Architektura systemu}
+\label{sec:impl:architektura}
+
+System składa się z~dwóch części, które nie komunikują się ze sobą
+bezpośrednio, lecz wyłącznie przez wspólny kontener w~usłudze Azure Blob
+Storage (\cref{fig:architektura}). Pierwszą częścią jest bot Discord,
+działający stale na maszynie wirtualnej serii~B. Odpowiada on za obsługę
+komend użytkownika, nagrywanie rozmowy, przesłanie nagrań do chmury,
+uruchomienie przetwarzania i~opublikowanie gotowych notatek. Drugą częścią
+jest moduł przetwarzający, uruchamiany tylko na czas przetwarzania nagrań.
+Zawiera on agentów odpowiedzialnych za transkrypcję i~generowanie notatek
+oraz moduł orkiestrujący, który kieruje ich pracą.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+      node distance=1.1cm and 1.6cm,
+      box/.style={draw, rounded corners, align=center, minimum width=3.2cm,
+                  minimum height=1.0cm, font=\small},
+      arr/.style={-Stealth, thick}]
+    \node[box] (discord) {Discord\\(kanał głosowy\\i~tekstowy)};
+    \node[box, right=of discord] (bot) {Bot\\(Node.js, \acs{vm} serii~B)};
+    \node[box, right=of bot] (blob) {Azure Blob Storage\\(nagrania, stan,\\wyniki)};
+    \node[box, below=1.6cm of blob] (job) {Moduł przetwarzający\\(Whisper, Ollama,\\orkiestrator)};
+    \node[box, below=1.6cm of bot] (arm) {Azure Resource\\Manager};
+    \draw[arr] (discord) -- node[above, font=\scriptsize]{audio} (bot);
+    \draw[arr, transform canvas={yshift=-3mm}] (bot) -- node[below, font=\scriptsize]{notatki} (discord);
+    \draw[arr, transform canvas={yshift=2mm}] (bot) -- node[above, font=\scriptsize]{.pcm, stan} (blob);
+    \draw[arr, transform canvas={yshift=-2mm}] (blob) -- node[below, font=\scriptsize]{notes.md} (bot);
+    \draw[arr] (bot) -- node[left, font=\scriptsize]{start} (arm);
+    \draw[arr] (arm.east) -- node[below=2pt, font=\scriptsize, align=center]{uruchomienie\\zadania} (arm.east -| job.west);
+    \draw[arr, transform canvas={xshift=2mm}] (job) -- node[right, font=\scriptsize]{wyniki, stan} (blob);
+    \draw[arr, transform canvas={xshift=-2mm}] (blob) -- node[left, font=\scriptsize]{nagrania} (job);
+  \end{tikzpicture}
+  \caption{Architektura systemu. Rysunek opracowany samodzielnie.}
+  \label{fig:architektura}
+\end{figure}
+
+Przebieg obsługi jednej sesji wygląda następująco. Użytkownik wpisuje na
+kanale tekstowym komendę \texttt{!start}, a~bot dołącza do kanału głosowego,
+na którym ten użytkownik się znajduje, i~zaczyna nagrywać każdego uczestnika
+osobno. Fragmenty nagrań są na bieżąco przesyłane do Blob Storage. Po
+komendzie \texttt{!stop} bot rozłącza się, czeka na zakończenie przesyłania
+plików, zapisuje stan sesji i~uruchamia moduł przetwarzający. Moduł ten
+pobiera nagrania, tworzy transkrypcję i~notatki, a~wyniki zapisuje z~powrotem
+w~Blob Storage. Bot co kilkanaście sekund sprawdza stan sesji i~po jego
+zmianie na \texttt{done} publikuje notatki na kanale tekstowym.
+
+Taki podział ma kilka zalet. Komponent działający stale wymaga bardzo
+niewielkich zasobów, więc może pracować na jednej z~najtańszych maszyn
+wirtualnych. Kosztowny sprzęt z~kartą graficzną jest potrzebny tylko przez
+czas przetwarzania. Wymiana danych wyłącznie przez Blob Storage sprawia
+natomiast, że obie części można rozwijać i~wdrażać niezależnie, a~awaria
+jednej z~nich nie powoduje utraty danych drugiej.
+
+%=====================================================================
+\section{Wykorzystane narzędzia i~środowisko}
+\label{sec:impl:narzedzia}
+
+% TODO: uzupełnij wersje systemu operacyjnego i narzędzi, z których
+% faktycznie korzystałeś.
+
+Bot został napisany w~języku JavaScript i~jest uruchamiany w~środowisku
+Node.js w~wersji~22. Do komunikacji z~Discordem wykorzystano biblioteki
+\texttt{discord.js} (obsługa zdarzeń i~wiadomości) oraz
+\texttt{@discordjs/voice} (połączenia głosowe). Dekodowanie dźwięku
+z~formatu Opus realizuje biblioteka \texttt{prism-media} wraz
+z~\texttt{@discordjs/opus}. Do komunikacji z~usługami Azure użyto oficjalnych
+bibliotek \texttt{@azure/storage-blob}, \texttt{@azure/identity} oraz
+\texttt{@azure/arm-appcontainers}. Na maszynie wirtualnej bot działa pod
+kontrolą menedżera procesów \texttt{pm2}, który uruchamia go ponownie po
+ewentualnej awarii.
+
+Moduł przetwarzający został napisany w~języku Python~3.12. Transkrypcję
+wykonuje pakiet \texttt{openai-whisper} korzystający z~biblioteki PyTorch,
+a~konwersję formatu nagrań program \texttt{ffmpeg}. Notatki są generowane
+przez model uruchamiany w~serwerze Ollama, z~którym moduł komunikuje się
+przez \acs{api} REST za pomocą biblioteki \texttt{requests}. Dostęp do Blob
+Storage zapewnia pakiet \texttt{azure-storage-blob}. Moduł jest budowany jako
+obraz Docker i~publikowany w~rejestrze Docker Hub.
+
+Kod źródłowy był przechowywany w~repozytorium Git na wydziałowym serwerze
+GitLab. Każda część systemu była rozwijana na osobnej gałęzi:
+\texttt{virtual-machine-b} (bot), \texttt{virtual-machine-d} (pierwotny
+wariant przetwarzania na maszynie wirtualnej) oraz \texttt{azure-job}
+(docelowy wariant przetwarzania w~kontenerze).
+
+%=====================================================================
+\section{Bot nagrywający rozmowy}
+\label{sec:impl:bot}
+
+\subsection{Obsługa komend}
+
+Bot reaguje na wiadomości wpisywane na kanałach tekstowych serwera. Obsługuje
+dwie komendy: \texttt{!start} (lub \texttt{!record}), rozpoczynającą
+nagrywanie, oraz \texttt{!stop}, kończącą je. Po otrzymaniu komendy
+\texttt{!start} bot sprawdza, czy autor wiadomości znajduje się na kanale
+głosowym, tworzy identyfikator nowej sesji i~dołącza do tego kanału
+(\cref{lst:bot:start}). Identyfikatorem sesji jest bieżący czas w~milisekundach,
+co gwarantuje unikalność i~pozwala łatwo sortować sesje chronologicznie.
+Parametr \texttt{selfDeaf: false} jest konieczny, ponieważ bot, który
+„wyłączył sobie słuchawki”, nie otrzymuje dźwięku od innych uczestników.
+
+\begin{lstlisting}[language=JavaScript,
+  caption={Obsługa komendy rozpoczynającej nagrywanie (fragment pliku \texttt{bot.js})},
+  label={lst:bot:start}]
+if (message.content === '!start' || message.content === '!record') {
+    const voiceChannel = message.member.voice.channel;
+    if (!voiceChannel) return message.reply('Wejdź na kanał głosowy!');
+
+    currentSessionId = Date.now().toString();
+    sessionChannel = message.channel;
+    pendingUploads = 0;
+    uploadedFiles = 0;
+    stopRequested = false;
+
+    currentConnection = joinVoiceChannel({
+        channelId: voiceChannel.id,
+        guildId: message.guild.id,
+        adapterCreator: message.guild.voiceAdapterCreator,
+        selfDeaf: false,
+    });
+    const receiver = currentConnection.receiver;
+    // ... obsługa zdarzeń speaking.start i speaking.end
+}
+\end{lstlisting}
+
+\subsection{Nagrywanie osobnych ścieżek uczestników}
+
+Discord przesyła dźwięk każdego uczestnika jako osobny strumień pakietów
+zakodowanych kodekiem Opus. Biblioteka \texttt{@discordjs/voice} udostępnia
+obiekt \texttt{receiver}, który zgłasza zdarzenie \texttt{speaking.start}
+w~chwili, gdy dany użytkownik zaczyna mówić. W~reakcji na to zdarzenie bot
+subskrybuje strumień tego użytkownika, dekoduje go do surowego formatu PCM
+(48~kHz, 2~kanały, próbki 16-bitowe) i~zapisuje do pliku
+(\cref{lst:bot:speaking}).
+
+\begin{lstlisting}[language=JavaScript,
+  caption={Rozpoczęcie nagrywania wypowiedzi użytkownika (fragment pliku \texttt{bot.js})},
+  label={lst:bot:speaking}]
+receiver.speaking.on('start', (userId) => {
+    if (activeRecordings.has(userId)) {
+        // użytkownik znów mówi przed upływem 3 s ciszy - kontynuujemy plik
+        const existing = activeRecordings.get(userId);
+        if (existing.stopTimeout) clearTimeout(existing.stopTimeout);
+        return;
+    }
+    const user = client.users.cache.get(userId);
+    const userName = (user ? user.username : userId)
+        .replace(/[^A-Za-z0-9.-]/g, '-');
+    const sessionId = currentSessionId;
+    const timestamp = Date.now();
+    const localFilename = path.join(recordingsDir,
+        `audio_${userName}_${timestamp}.pcm`);
+    const blobName =
+        `sessions/${sessionId}/audio_${userName}_${timestamp}.pcm`;
+
+    pendingUploads += 1;
+    const fileStream = fs.createWriteStream(localFilename);
+    fileStream.on('finish', async () => {
+        try {
+            await uploadFileToAzure(localFilename, blobName);
+            uploadedFiles += 1;
+        } finally {
+            pendingUploads -= 1;
+            if (stopRequested && pendingUploads === 0) {
+                finalizeSession(sessionId, sessionChannel, uploadedFiles);
+            }
+        }
+    });
+
+    const audioStream = receiver.subscribe(userId,
+        { end: { behavior: EndBehaviorType.Manual } });
+    const opusDecoder = new prism.opus.Decoder(
+        { rate: 48000, channels: 2, frameSize: 960 });
+    audioStream.pipe(opusDecoder).pipe(fileStream);
+
+    activeRecordings.set(userId,
+        { audioStream, fileStream, userName, stopTimeout: null });
+});
+\end{lstlisting}
+
+Nazwa każdego pliku ma postać
+\texttt{audio\_<użytkownik>\_<znacznik czasu>.pcm}. Znacznik czasu to moment
+rozpoczęcia wypowiedzi w~milisekundach. Jest on potrzebny modułowi
+transkrypcji do ułożenia wypowiedzi wszystkich uczestników we właściwej
+kolejności. Nazwa użytkownika jest oczyszczana ze wszystkich znaków poza
+literami, cyframi, kropką i~myślnikiem. Zapobiega to problemom ze ścieżkami
+plików, a~także gwarantuje, że znak podkreślenia, używany jako separator,
+nie pojawi się w~nazwie użytkownika.
+
+\subsection{Wykrywanie ciszy i~podział nagrań}
+
+Nagrywanie całej sesji jako jednego, wielogodzinnego pliku na uczestnika
+byłoby niekorzystne: plik byłby przesyłany do chmury dopiero po zakończeniu
+sesji, a~jego utrata oznaczałaby utratę całego nagrania. Dlatego bot dzieli
+nagrania na fragmenty. Gdy użytkownik przestaje mówić, uruchamiany jest
+licznik czasu. Jeśli przez 3~sekundy użytkownik nie zacznie mówić ponownie,
+strumień jest zamykany, a~plik przesyłany do Blob Storage
+(\cref{lst:bot:cisza}). Jeśli zacznie mówić wcześniej, licznik jest
+anulowany (\cref{lst:bot:speaking}, linie~2--7), a~wypowiedź trafia do tego
+samego pliku.
+
+\begin{lstlisting}[language=JavaScript,
+  caption={Zamykanie nagrania po 3 sekundach ciszy (fragment pliku \texttt{bot.js})},
+  label={lst:bot:cisza}]
+receiver.speaking.on('end', (userId) => {
+    const rec = activeRecordings.get(userId);
+    if (!rec) return;
+    rec.stopTimeout = setTimeout(() => {
+        if (rec.audioStream && !rec.audioStream.destroyed)
+            rec.audioStream.destroy();
+        if (rec.fileStream) rec.fileStream.end();
+        activeRecordings.delete(userId);
+    }, 3000);
+});
+\end{lstlisting}
+
+Zamknięcie strumienia pliku wywołuje zdarzenie \texttt{finish}, w~którym plik
+jest przesyłany do Blob Storage i~usuwany z~dysku maszyny wirtualnej.
+Licznik \texttt{pendingUploads} przechowuje liczbę plików, których przesyłanie
+jeszcze trwa. Po komendzie \texttt{!stop} bot zamyka wszystkie otwarte
+nagrania i~rozłącza się z~kanału, ale sesję finalizuje dopiero wtedy, gdy
+licznik ten spadnie do zera. Dzięki temu moduł przetwarzający nie zostanie
+uruchomiony, zanim do chmury trafią wszystkie nagrania.
+
+\subsection{Odporność na błędy}
+
+Bot ma działać bez nadzoru przez wiele dni, dlatego pojedynczy błąd nie może
+zakończyć jego procesu. Każdy strumień (połączenia głosowego, dźwięku,
+dekodera i~pliku) ma własną funkcję obsługi błędów, która jedynie zapisuje
+komunikat w~dzienniku. Dodatkowo zarejestrowano globalną obsługę
+nieobsłużonych odrzuceń obietnic (\texttt{unhandledRejection}), np.~przy
+chwilowym braku połączenia z~Azure lub braku uprawnień do pisania na
+kanale.
+
+%=====================================================================
+\section{Przechowywanie danych i~stan sesji}
+\label{sec:impl:stan}
+
+Wszystkie dane sesji są przechowywane w~jednym kontenerze Blob Storage, pod
+wspólnym prefiksem \texttt{sessions/<id\_sesji>/}. Strukturę katalogu sesji
+przedstawiono na \cref{lst:blob:struktura}. Pliki \texttt{.pcm} są usuwane
+po udanym przetworzeniu sesji, ponieważ stanowią zdecydowaną większość
+przechowywanych danych. Transkrypcja, notatki i~plik stanu zajmują
+pojedyncze kilobajty, więc są zachowywane do celów diagnostycznych.
+
+\begin{lstlisting}[caption={Struktura danych jednej sesji w~Blob Storage},
+  label={lst:blob:struktura}, numbers=none]
+audio-files/
+  sessions/
+    1762514000000/
+      audio_gracz1_1762514003512.pcm
+      audio_gracz2_1762514004120.pcm
+      ...
+      status.json        # stan sesji
+      transcript.txt     # transkrypcja (po etapie 1)
+      notes.md           # notatki (po etapie 2)
+\end{lstlisting}
+
+Postęp przetwarzania jest opisany w~pliku \texttt{status.json}, który pełni
+rolę prostej maszyny stanów współdzielonej przez bota i~moduł przetwarzający.
+Możliwe stany zestawiono w~\cref{tab:stany}. Bot tworzy plik w~stanie
+\texttt{recorded} po przesłaniu wszystkich nagrań, a~moduł przetwarzający
+zmienia stan w~miarę postępu prac. Przykładową zawartość pliku po
+zakończeniu przetwarzania przedstawiono na \cref{lst:status}.
+
+\begin{table}[htbp]
+  \caption{Stany sesji zapisywane w~pliku \texttt{status.json}}
+  \centering
+  \begin{tabular}{|l|p{6.5cm}|l|}
+    \hline
+    \textbf{Stan} & \textbf{Znaczenie} & \textbf{Ustawia} \\
+    \hline
+    \texttt{recorded}    & nagrania przesłane, sesja czeka na przetworzenie & bot \\
+    \texttt{processing}  & transkrypcja w~toku lub przerwana & orkiestrator \\
+    \texttt{transcribed} & transkrypcja zapisana, sesja czeka na notatki & orkiestrator \\
+    \texttt{done}        & notatki gotowe & orkiestrator \\
+    \texttt{error}       & błąd przetwarzania (opis w~polu \texttt{error}) & orkiestrator \\
+    \hline
+  \end{tabular}
+  \label{tab:stany}
+\end{table}
+
+\begin{lstlisting}[caption={Przykładowa zawartość pliku \texttt{status.json}},
+  label={lst:status}, numbers=none]
+{
+  "session_id": "1762514000000",
+  "status": "done",
+  "created_at": "2026-11-07T19:13:20.000Z",
+  "updated_at": "2026-11-07T20:41:05.512Z",
+  "notes_blob": "sessions/1762514000000/notes.md",
+  "notes_model": "gemma4:31b"
+}
+\end{lstlisting}
+
+Rozwiązanie oparte na pliku w~Blob Storage zamiast na bazie danych lub
+kolejce komunikatów zostało wybrane ze względu na prostotę. Obie części
+systemu i~tak korzystają z~Blob Storage, więc nie było potrzeby tworzenia
+i~opłacania kolejnej usługi. Przy jednej sesji przetwarzanej w~danym
+momencie nie występuje też ryzyko jednoczesnego zapisu tego samego pliku
+przez kilka procesów.
+
+%=====================================================================
+\section{Moduł transkrypcji}
+\label{sec:impl:transkrypcja}
+
+Moduł transkrypcji (plik \texttt{transcribe.py}) zamienia nagrania jednej
+sesji na tekst w~postaci dialogu. Pełni on rolę pierwszego agenta systemu.
+Jego działanie składa się z~czterech kroków: pobrania nagrań, konwersji
+formatu, rozpoznania mowy oraz połączenia wypowiedzi w~jeden dialog.
+
+\subsection{Ładowanie modelu}
+
+Załadowanie modelu \texttt{large-v3} do pamięci karty graficznej trwa kilkadziesiąt
+sekund, dlatego model jest ładowany tylko raz na całe uruchomienie modułu
+i~przechowywany w~zmiennej globalnej (\cref{lst:tr:model}). Funkcja
+\texttt{unload\_model} zwalnia pamięć karty graficznej po zakończeniu
+transkrypcji, aby zrobić miejsce dla modelu językowego. Wagi modelu są
+wbudowane w~obraz kontenera, dzięki czemu nie trzeba ich pobierać przy każdym
+uruchomieniu.
+
+\begin{lstlisting}[language=Python,
+  caption={Ładowanie i~zwalnianie modelu Whisper (fragment pliku \texttt{transcribe.py})},
+  label={lst:tr:model}]
+def load_model(model_size: str = WHISPER_MODEL):
+    global _model, _device
+    if _model is None:
+        import whisper
+        _device = _pick_device()   # "cuda", jeśli dostępna, inaczej "cpu"
+        _model = whisper.load_model(model_size, device=_device,
+                                    download_root=WHISPER_CACHE_DIR)
+    return _model
+
+def unload_model():
+    global _model
+    if _model is None:
+        return
+    import torch
+    _model = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+\end{lstlisting}
+
+\subsection{Pobieranie i~konwersja nagrań}
+
+Moduł pobiera listę plików \texttt{.pcm} z~katalogu sesji i~z~nazwy każdego
+z~nich odczytuje nazwę użytkownika oraz znacznik czasu rozpoczęcia
+wypowiedzi. Pliki mniejsze niż 4~KB są pomijane. Zawierają one zaledwie
+ułamek sekundy dźwięku, zwykle przypadkowy szum, na którym model Whisper ma
+skłonność do generowania nieistniejących słów. Pozostałe pliki są pobierane
+strumieniowo i~konwertowane programem \texttt{ffmpeg} z~formatu 48~kHz stereo
+do formatu 16~kHz mono, w~którym model i~tak przetwarza dźwięk
+(\cref{lst:tr:ffmpeg}). Zmniejsza to rozmiar pliku sześciokrotnie. Pliki
+tymczasowe są usuwane od razu po przetworzeniu, ponieważ dysk kontenera jest
+niewielki.
+
+\begin{lstlisting}[language=Python,
+  caption={Konwersja i~transkrypcja pojedynczego nagrania (fragment pliku \texttt{transcribe.py})},
+  label={lst:tr:ffmpeg}]
+for blob in blobs:
+    filename = os.path.basename(blob.name)
+    parts = filename.split('_')          # audio_<uzytkownik>_<czas>.pcm
+    user_name = parts[1]
+    file_start_time_ms = int(parts[2].split('.')[0])
+
+    if (blob.size or 0) < 4096:
+        continue                          # pusty lub zbyt krótki plik
+
+    local_path = os.path.join(session_dir, filename)
+    wav_path = local_path[:-len(".pcm")] + ".wav"
+    try:
+        _download_blob(container_client, blob.name, local_path)
+        subprocess.run([
+            'ffmpeg', '-y', '-loglevel', 'error',
+            '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', local_path,
+            '-ar', '16000', '-ac', '1', wav_path
+        ], check=True)
+        result = model.transcribe(wav_path, language="pl", fp16=use_fp16)
+    except Exception as e:
+        continue                          # błąd jednego pliku nie przerywa sesji
+    finally:
+        for p in (local_path, wav_path):
+            if os.path.exists(p):
+                os.remove(p)
+    # ... dodanie segmentów do wspólnej osi czasu
+\end{lstlisting}
+
+Język transkrypcji jest ustawiony na sztywno jako polski. Automatyczne
+wykrywanie języka na podstawie pierwszych sekund nagrania myliło się przy
+krótkich wypowiedziach, a~sesje są prowadzone wyłącznie po polsku. Obliczenia
+w~precyzji połówkowej (\texttt{fp16}) są włączane tylko na karcie graficznej,
+ponieważ procesor ich nie obsługuje.
+
+% TODO: potwierdź powyższe uzasadnienie ustawienia języka na sztywno
+% własnymi obserwacjami.
+
+\subsection{Łączenie wypowiedzi w~dialog}
+
+Model Whisper zwraca dla każdego nagrania listę segmentów tekstu wraz
+z~czasem ich rozpoczęcia liczonym od początku pliku. Dodanie do tego czasu
+znacznika zapisanego w~nazwie pliku daje bezwzględny czas wypowiedzi. Moduł
+zbiera segmenty ze wszystkich plików na wspólnej osi czasu, sortuje je,
+a~następnie łączy kolejne segmenty tego samego mówcy w~jeden blok
+(\cref{lst:tr:timeline}).
+
+\begin{lstlisting}[language=Python,
+  caption={Budowa chronologicznego dialogu (fragment pliku \texttt{transcribe.py})},
+  label={lst:tr:timeline}]
+for segment in result['segments']:
+    text = segment['text'].strip()
+    if not text or len(text) < 2:
+        continue
+    absolute_time = file_start_time_ms + segment['start'] * 1000
+    global_timeline.append({"time": absolute_time,
+                            "user": user_name, "text": text})
+
+global_timeline.sort(key=lambda x: x["time"])
+
+transcript, last_user, current_block = [], None, ""
+for item in global_timeline:
+    if item["user"] == last_user:
+        current_block += " " + item["text"]
+    else:
+        if last_user:
+            transcript.append(f"[{last_user}]: {current_block}")
+        last_user = item["user"]
+        current_block = item["text"]
+if last_user and current_block:
+    transcript.append(f"[{last_user}]: {current_block}")
+return "\n".join(transcript)
+\end{lstlisting}
+
+Wynikiem jest tekst, w~którym każda linia zawiera nazwę mówcy w~nawiasach
+kwadratowych i~jego wypowiedź, np.~\texttt{[gracz1]: Idziemy do karczmy.}
+Dzięki nagrywaniu osobnych ścieżek przypisanie wypowiedzi do mówcy jest
+zawsze poprawne, nawet gdy kilka osób mówi jednocześnie.
+
+%=====================================================================
+\section{Moduł generowania notatek}
+\label{sec:impl:notatki}
+
+Moduł generowania notatek (plik \texttt{create\_notes.py}) zawiera dwóch
+agentów opartych na tym samym modelu językowym, uruchamianym w~serwerze
+Ollama. Agent streszczający przetwarza kolejne fragmenty transkrypcji,
+a~agent redagujący scala ich streszczenia w~notatki końcowe.
+
+\subsection{Przygotowanie transkrypcji}
+
+Przed przekazaniem do modelu transkrypcja jest wstępnie przetwarzana. Nazwy
+użytkowników Discorda są zamieniane na imiona postaci, w~które wcielają się
+gracze, oraz na oznaczenie prowadzącego sesję (\cref{lst:notes:nick}).
+Dzięki temu model opisuje wydarzenia z~perspektywy fabuły, a~nie rozmowy
+między użytkownikami. Lista uczestników i~ich ról jest również umieszczana
+w~instrukcjach systemowych obu agentów.
+
+\begin{lstlisting}[language=Python,
+  caption={Zamiana nazw użytkowników na imiona postaci (fragment pliku \texttt{create\_notes.py})},
+  label={lst:notes:nick}]
+NICK_MAP = {
+    "artisdead3":   "Frum Runegaser",
+    "hatandhistea": "Grimmar",
+    "ayuki9474":    "Nyx",
+    "asutosao":     "Kalys",
+    "sjugetti":     "Mistrz Gry (MG)",
+}
+
+def podmien_nicki(tekst: str) -> str:
+    for nick, postac in NICK_MAP.items():
+        tekst = re.sub(re.escape(nick), postac, tekst, flags=re.IGNORECASE)
+    return tekst
+\end{lstlisting}
+
+Następnie transkrypcja jest dzielona na fragmenty o~długości nieprzekraczającej
+12~000 znaków. Podział następuje zawsze na granicy linii, więc żadna
+wypowiedź nie zostaje rozcięta (\cref{lst:notes:podzial}). Długość fragmentu
+dobrano tak, aby fragment wraz z~instrukcjami i~odpowiedzią mieścił się
+w~oknie kontekstowym o~rozmiarze 16~384 tokenów.
+
+\begin{lstlisting}[language=Python,
+  caption={Podział transkrypcji na fragmenty (fragment pliku \texttt{create\_notes.py})},
+  label={lst:notes:podzial}]
+def podziel_na_fragmenty(tekst, max_znakow=MAX_ZNAKOW_FRAGMENT):
+    fragmenty, biezacy, dlugosc = [], [], 0
+    for linia in tekst.split("\n"):
+        if dlugosc + len(linia) > max_znakow and biezacy:
+            fragmenty.append("\n".join(biezacy))
+            biezacy, dlugosc = [], 0
+        biezacy.append(linia)
+        dlugosc += len(linia)
+    if biezacy:
+        fragmenty.append("\n".join(biezacy))
+    return fragmenty
+\end{lstlisting}
+
+\subsection{Instrukcje systemowe agentów}
+
+Zachowanie obu agentów jest określone przez instrukcje systemowe. Instrukcja
+agenta streszczającego informuje model, że tekst pochodzi z~automatycznej
+transkrypcji i~zawiera błędy rozpoznawania mowy, które należy pominąć zamiast
+dosłownie powtarzać lub zgadywać ich znaczenie. Nakazuje też pisać zwięzłą
+prozę bez formatowania, ponieważ wynik jest tekstem roboczym. Instrukcja
+agenta redagującego narzuca natomiast dokładną strukturę notatek w~formacie
+Markdown (\cref{lst:notes:prompt}).
+
+\begin{lstlisting}[caption={Fragment instrukcji systemowej agenta redagującego},
+  label={lst:notes:prompt}, numbers=none]
+Przygotuj notatki w formacie Markdown, dokładnie w tej strukturze
+(użyj każdego nagłówka DOKŁADNIE RAZ):
+
+## Podsumowanie sesji
+Spójna, chronologiczna narracja w formie normalnej prozy (kilka akapitów)...
+
+## Kluczowe informacje na przyszłość
+Lista punktowana najważniejszych faktów, NPC-ów, miejsc, przedmiotów,
+zadań, obietnic czy tajemnic...
+
+## Otwarte wątki / co dalej
+Lista punktowana tego, dokąd drużyna zmierza lub co planuje zrobić dalej...
+\end{lstlisting}
+
+\subsection{Komunikacja z~modelem językowym}
+
+Zapytania do modelu są wysyłane do lokalnego serwera Ollama przez jego
+\acs{api} REST (\cref{lst:notes:ollama}). Oprócz treści zapytania i~instrukcji
+systemowej przekazywane są dwa parametry. Rozmiar okna kontekstowego
+(\texttt{num\_ctx}) jest jawnie zwiększany do 16~384 tokenów, ponieważ
+domyślna wartość w~Ollamie wynosi kilka tysięcy tokenów, a~zbyt długie
+zapytanie jest po cichu przycinane. Model widzi wtedy tylko część
+fragmentu i~zaczyna zmyślać brakujące wydarzenia. Temperatura ustawiona na
+0{,}3 zmniejsza losowość odpowiedzi. Jeśli liczba tokenów zapytania osiągnie
+rozmiar okna, moduł wypisuje ostrzeżenie. Każde zapytanie jest ponawiane do
+trzech razy, z~rosnącym odstępem czasu, w~razie przekroczenia limitu czasu
+lub błędu połączenia.
+
+\begin{lstlisting}[language=Python,
+  caption={Wysłanie zapytania do modelu językowego (fragment pliku \texttt{create\_notes.py})},
+  label={lst:notes:ollama}]
+def zapytaj_ollame(prompt: str, system: str = "") -> str:
+    payload = {
+        "model": MODEL_NAME,
+        "prompt": prompt,
+        "system": system,
+        "stream": False,
+        "options": {"num_ctx": NUM_CTX, "temperature": TEMPERATURE},
+    }
+    for proba in range(1, LICZBA_PROB + 1):
+        try:
+            odpowiedz = requests.post(OLLAMA_URL, json=payload,
+                                      timeout=TIMEOUT_SEKUNDY)
+            odpowiedz.raise_for_status()
+            dane = odpowiedz.json()
+            if dane.get("prompt_eval_count", 0) >= NUM_CTX:
+                print("[uwaga] Prompt wypełnił cały kontekst.")
+            return dane.get("response", "").strip()
+        except requests.exceptions.RequestException as e:
+            print(f"[uwaga] Próba {proba}/{LICZBA_PROB}: {e}")
+        if proba < LICZBA_PROB:
+            time.sleep(15 * proba)
+    raise RuntimeError("Brak odpowiedzi od Ollamy po kilku próbach.")
+\end{lstlisting}
+
+\subsection{Współpraca agentów}
+
+Funkcja \texttt{generate\_notes} łączy opisane elementy w~całość
+(\cref{lst:notes:generate}). Agent streszczający jest wywoływany kolejno dla
+każdego fragmentu, a~w~zapytaniu otrzymuje informację o~numerze fragmentu
+i~ich łącznej liczbie. Uzyskane streszczenia są następnie łączone w~jeden
+tekst i~przekazywane agentowi redagującemu, który tworzy z~nich notatki
+końcowe. Ponieważ streszczenia są znacznie krótsze od fragmentów
+transkrypcji, ich suma mieści się w~oknie kontekstowym modelu nawet dla
+kilkugodzinnych sesji.
+
+\begin{lstlisting}[language=Python,
+  caption={Współpraca agenta streszczającego i~redagującego (fragment pliku \texttt{create\_notes.py})},
+  label={lst:notes:generate}]
+def generate_notes(transcript_text: str, progress_prefix: str = "") -> str:
+    tekst = podmien_nicki(transcript_text)
+    fragmenty = podziel_na_fragmenty(tekst)
+
+    streszczenia = []
+    for i, fragment in enumerate(fragmenty, start=1):
+        # agent streszczający
+        streszczenia.append(podsumuj_fragment(fragment, i, len(fragmenty)))
+
+    # agent redagujący
+    return stworz_finalne_notatki(streszczenia)
+\end{lstlisting}
+
+%=====================================================================
+\section{Orkiestracja przetwarzania}
+\label{sec:impl:orkiestrator}
+
+Moduł orkiestrujący (plik \texttt{orchestrator.py}) jest punktem wejścia
+części przetwarzającej. Wyszukuje w~Blob Storage sesje oczekujące na
+przetworzenie, uruchamia dla nich kolejnych agentów i~aktualizuje ich stan.
+
+Na karcie graficznej o~pojemności 16~GB nie mieszczą się jednocześnie model
+Whisper \texttt{large-v3} oraz model językowy. Dlatego przetwarzanie podzielono
+na dwie fazy (\cref{lst:orch:main}). W~pierwszej fazie transkrybowane są
+wszystkie oczekujące sesje, po czym model Whisper jest zwalniany z~pamięci.
+W~drugiej fazie dla wszystkich sesji w~stanie \texttt{transcribed} generowane
+są notatki. Podział ten pozwala też uniknąć wielokrotnego ładowania modeli,
+gdy w~kolejce czeka kilka sesji.
+
+\begin{lstlisting}[language=Python,
+  caption={Główna funkcja modułu orkiestrującego (fragment pliku \texttt{orchestrator.py})},
+  label={lst:orch:main}]
+def main() -> int:
+    conn_str = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
+    if not conn_str:
+        return 1
+    service_client = BlobServiceClient.from_connection_string(conn_str)
+    container_client = service_client.get_container_client(CONTAINER_NAME)
+
+    errors = transcribe_phase(container_client)   # faza 1: Whisper
+    errors += notes_phase(container_client)       # faza 2: LLM
+
+    return 1 if errors else 0
+\end{lstlisting}
+
+Faza transkrypcji (\cref{lst:orch:transcribe}) przetwarza sesje w~stanie
+\texttt{recorded} oraz \texttt{processing}. Drugi z~tych stanów oznacza
+sesję, której przetwarzanie zostało przerwane, np.~z~powodu przekroczenia
+limitu czasu działania. Transkrypcja jest operacją idempotentną, więc można
+ją bezpiecznie powtórzyć od początku. Po przetworzeniu wszystkich znalezionych
+sesji orkiestrator nie kończy od razu pracy, lecz jeszcze dwukrotnie, co
+30~sekund, sprawdza, czy nie pojawiła się nowa sesja. Pozwala to obsłużyć
+sesję zakończoną w~trakcie przetwarzania poprzedniej bez ponownego
+uruchamiania całego modułu.
+
+\begin{lstlisting}[language=Python,
+  caption={Faza transkrypcji (fragment pliku \texttt{orchestrator.py})},
+  label={lst:orch:transcribe}]
+def transcribe_phase(container_client):
+    errors, model = 0, None
+    attempts_left = RESCAN_ATTEMPTS
+    while True:
+        pending = find_sessions(container_client, ("recorded", "processing"))
+        if not pending:
+            if attempts_left <= 0:
+                break
+            attempts_left -= 1
+            time.sleep(RESCAN_DELAY_SECONDS)
+            continue
+        attempts_left = RESCAN_ATTEMPTS
+        if model is None:
+            model = transcribe.load_model()
+        for session_id, status in pending:
+            status["status"] = "processing"
+            write_status(container_client, session_id, status)
+            try:
+                text = transcribe.transcribe_session(
+                    container_client, session_id, model=model)
+                blob = container_client.get_blob_client(
+                    f"sessions/{session_id}/transcript.txt")
+                blob.upload_blob(text.encode("utf-8"), overwrite=True)
+                status["status"] = "transcribed"
+                write_status(container_client, session_id, status)
+            except Exception as e:
+                mark_error(container_client, session_id, status, e)
+                errors += 1
+    if model is not None:
+        transcribe.unload_model()
+    return errors
+\end{lstlisting}
+
+Faza generowania notatek działa analogicznie. Przed jej rozpoczęciem
+orkiestrator czeka na uruchomienie serwera Ollama i~sprawdza, czy wybrany
+model jest dostępny lokalnie. Jeśli nie został wbudowany w~obraz kontenera,
+jest pobierany. Po zapisaniu notatek sesja otrzymuje stan \texttt{done},
+a~jej pliki \texttt{.pcm} są usuwane z~Blob Storage.
+
+Kod wyjścia modułu wynosi~0, gdy wszystkie sesje zostały przetworzone
+poprawnie, oraz~1, gdy którakolwiek zakończyła się błędem. Dzięki temu nieudane
+wykonanie jest widoczne w~portalu Azure jako zakończone niepowodzeniem.
+
+%=====================================================================
+\section{Pierwotny wariant wdrożenia na maszynach wirtualnych}
+\label{sec:impl:vm}
+
+% TODO: dopisz rzeczywisty rozmiar maszyny serii D, czasy przetwarzania
+% i koszty, które skłoniły do zmiany wariantu.
+
+W~pierwszej wersji systemu część przetwarzająca działała na osobnej maszynie
+wirtualnej serii~D (gałąź \texttt{virtual-machine-d}). Maszyna ta była
+domyślnie zatrzymana. Bot, po przesłaniu nagrań, sprawdzał jej stan
+i~w~razie potrzeby uruchamiał ją przez \acs{api} Azure Resource Manager
+(\cref{lst:vm:start}).
+
+\begin{lstlisting}[language=JavaScript,
+  caption={Uruchamianie maszyny przetwarzającej przez bota (pierwotna wersja pliku \texttt{bot.js})},
+  label={lst:vm:start}]
+async function startProcessingVM() {
+    const view = await computeClient.virtualMachines.instanceView(
+        AZURE_RESOURCE_GROUP, AZURE_PROCESSING_VM_NAME);
+    const powerState = view.statuses
+        ?.find(s => s.code?.startsWith('PowerState/'))?.code;
+    if (powerState === 'PowerState/running') return;  // już działa
+    computeClient.virtualMachines.beginStart(
+        AZURE_RESOURCE_GROUP, AZURE_PROCESSING_VM_NAME);
+}
+\end{lstlisting}
+
+Po starcie systemu operacyjnego menedżer usług \texttt{systemd} automatycznie
+uruchamiał moduł orkiestrujący. Ten przetwarzał oczekujące sesje, a~na koniec
+zatrzymywał i~zwalniał maszynę, na której działał (\cref{lst:vm:dealloc}).
+Nazwę maszyny i~jej grupę zasobów moduł odczytywał z~usługi metadanych
+instancji (ang.~\textit{Instance Metadata Service}), a~do uwierzytelnienia
+wykorzystywał tożsamość zarządzaną maszyny z~rolą pozwalającą zarządzać
+maszynami wirtualnymi.
+
+\begin{lstlisting}[language=Python,
+  caption={Samodzielne zwolnienie maszyny po zakończeniu pracy (gałąź \texttt{virtual-machine-d})},
+  label={lst:vm:dealloc}]
+def deallocate_self():
+    meta = get_instance_metadata()   # zapytanie do 169.254.169.254
+    credential = ManagedIdentityCredential()
+    compute_client = ComputeManagementClient(
+        credential, meta["subscription_id"])
+    compute_client.virtual_machines.begin_deallocate(
+        meta["resource_group"], meta["vm_name"])
+\end{lstlisting}
+
+Wariant ten działał poprawnie, ale miał istotne wady. Maszyna serii~D nie ma
+karty graficznej, więc transkrypcja była wykonywana na procesorze
+mniejszym modelem \texttt{medium}, a~mimo to trwała długo. Do generowania
+notatek wykorzystywano model językowy dostępny w~usłudze chmurowej Ollamy,
+czyli treść transkrypcji była przesyłana do zewnętrznego dostawcy.
+Uruchomienie maszyny wirtualnej z~kartą graficzną rozwiązałoby te problemy,
+ale wymagałoby przydziału limitu na maszyny z~\acs{gpu}, a~start i~zatrzymanie
+całej maszyny trwają kilka minut. Dlatego zdecydowano się przenieść część
+przetwarzającą do zadania Azure Container Apps uruchamianego na bezserwerowym
+\acs{gpu}.
+
+% TODO: zweryfikuj powyższe powody (CPU, model "-cloud" w Ollamie,
+% limity GPU na subskrypcji studenckiej) z własnymi doświadczeniami.
+
+%=====================================================================
+\section{Wdrożenie jako zadanie Azure Container Apps}
+\label{sec:impl:job}
+
+\subsection{Obraz kontenera}
+
+Część przetwarzająca jest budowana jako jeden obraz Docker, zawierający
+interpreter Pythona, bibliotekę PyTorch z~obsługą CUDA, program
+\texttt{ffmpeg}, serwer Ollama oraz kod modułów
+(\cref{lst:docker}). Obraz budowany jest dwuetapowo. Z~oficjalnego obrazu
+Ollamy kopiowany jest tylko plik wykonywalny serwera i~biblioteki dla
+CUDA~12, a~pominięte zostają biblioteki dla kart AMD i~nowszych wersji CUDA.
+Zmniejsza to rozmiar obrazu o~ok.~3~GB i~skraca czas uruchomienia zadania.
+Biblioteka PyTorch jest instalowana w~wersji dla CUDA~12.6, ponieważ wersja
+sterownika karty graficznej w~usłudze bezserwerowej nie jest kontrolowana
+przez użytkownika. W~obraz wbudowano też wagi modelu Whisper, a~opcjonalnie
+również model językowy.
+
+\begin{lstlisting}[language=bash,
+  caption={Najważniejsze fragmenty pliku \texttt{Dockerfile}},
+  label={lst:docker}]
+FROM ollama/ollama:${OLLAMA_VERSION} AS ollama
+RUN rm -rf /usr/lib/ollama/rocm* /usr/lib/ollama/cuda_v13 \
+           /usr/lib/ollama/mlx_cuda_v13
+
+FROM python:3.12-slim-bookworm
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates
+COPY --from=ollama /usr/bin/ollama /usr/bin/ollama
+COPY --from=ollama /usr/lib/ollama /usr/lib/ollama
+
+COPY requirements.txt .
+RUN pip install torch --index-url https://download.pytorch.org/whl/cu126 \
+ && pip install -r requirements.txt
+
+# wagi Whispera wbudowane w obraz (ok. 3 GB dla large-v3)
+RUN python -c "import os, whisper; m=os.environ['WHISPER_MODEL']; \
+    whisper._download(whisper._MODELS[m], os.environ['WHISPER_CACHE_DIR'], False)"
+
+COPY entrypoint.sh orchestrator.py transcribe.py create_notes.py ./
+ENTRYPOINT ["/app/entrypoint.sh"]
+\end{lstlisting}
+
+Punktem wejścia kontenera jest skrypt \texttt{entrypoint.sh}
+(\cref{lst:entrypoint}). Uruchamia on w~tle serwer Ollama, a~następnie moduł
+orkiestrujący. Po zakończeniu orkiestratora zatrzymuje serwer Ollama
+i~kończy kontener z~kodem wyjścia orkiestratora. Skrypt przekazuje też
+orkiestratorowi sygnał \texttt{SIGTERM}, wysyłany przez Azure przy ręcznym
+zatrzymaniu zadania lub przekroczeniu limitu czasu.
+
+\begin{lstlisting}[language=bash,
+  caption={Skrypt startowy kontenera \texttt{entrypoint.sh}},
+  label={lst:entrypoint}]
+ollama serve > >(sed -u 's/^/[ollama] /') 2>&1 &
+OLLAMA_PID=$!
+
+python -u /app/orchestrator.py "$@" &
+APP_PID=$!
+trap 'kill -TERM "$APP_PID" 2>/dev/null' TERM INT
+
+wait "$APP_PID"
+CODE=$?
+
+kill -TERM "$OLLAMA_PID" 2>/dev/null
+wait "$OLLAMA_PID" 2>/dev/null
+exit "$CODE"
+\end{lstlisting}
+
+\subsection{Konfiguracja zadania}
+
+Zadanie zostało utworzone w~środowisku Container Apps działającym w~trybie
+profili obciążenia (ang.~\textit{workload profiles}), w~regionie, w~którym
+dostępne są bezserwerowe karty graficzne. Wykorzystano profil
+\texttt{Consumption-GPU-NC8as-T4}, udostępniający 8~rdzeni procesora,
+56~GB pamięci operacyjnej oraz kartę NVIDIA T4 z~16~GB pamięci. Zadanie jest
+uruchamiane ręcznie (przez bota), z~limitem czasu wykonania wynoszącym
+4~godziny i~bez automatycznych ponowień. Dane dostępowe do Blob Storage są
+przekazywane jako sekret, a~nie zapisane w~obrazie (\cref{lst:az:job}).
+
+\begin{lstlisting}[language=bash,
+  caption={Utworzenie zadania za pomocą Azure CLI},
+  label={lst:az:job}]
+az containerapp job create -g <rg> -n dnd-notes-job \
+  --environment <env> --workload-profile-name gput4 \
+  --trigger-type Manual --parallelism 1 --replica-completion-count 1 \
+  --replica-timeout 14400 --replica-retry-limit 0 \
+  --cpu 8 --memory 56Gi \
+  --image docker.io/<user>/dnd-notes:0.1 \
+  --secrets storage-conn="<connection string>" \
+  --env-vars AZURE_STORAGE_CONNECTION_STRING=secretref:storage-conn
+\end{lstlisting}
+
+Model językowy \texttt{gemma4:31b} w~domyślnej wersji zajmuje ok.~20~GB,
+więc nie mieści się w~całości w~16~GB pamięci karty T4. Ollama automatycznie
+umieszcza część warstw modelu w~pamięci operacyjnej i~wykonuje je na
+procesorze. Spowalnia to generowanie notatek, ale pozwala korzystać z~modelu
+o~lepszej jakości niż modele mieszczące się w~całości na karcie.
+
+% TODO: dodaj, jeśli testowałeś mniejsze modele (np. gemma4 w mniejszym
+% rozmiarze) i dlaczego zostałeś przy 31b.
+
+%=====================================================================
+\section{Integracja bota z~zadaniem przetwarzającym}
+\label{sec:impl:integracja}
+
+Po przesłaniu wszystkich nagrań bot zapisuje plik stanu sesji i~uruchamia
+zadanie przetwarzające (\cref{lst:bot:job}). Przed uruchomieniem sprawdza, czy
+nie trwa już inne wykonanie zadania. Jeśli tak, nowe wykonanie nie jest
+tworzone, ponieważ działający orkiestrator sam znajdzie nową sesję podczas
+ponownego przeszukiwania Blob Storage. Zapobiega to jednoczesnemu
+uruchomieniu dwóch kosztownych instancji z~kartą graficzną. Do
+uwierzytelnienia bot wykorzystuje tożsamość zarządzaną maszyny wirtualnej,
+której przypisano rolę z~uprawnieniami do uruchamiania zadania i~odczytu
+listy jego wykonań.
+
+\begin{lstlisting}[language=JavaScript,
+  caption={Uruchamianie zadania przetwarzającego (fragment pliku \texttt{bot.js})},
+  label={lst:bot:job}]
+const credential = new ManagedIdentityCredential();
+jobsClient = new ContainerAppsAPIClient(credential, AZURE_SUBSCRIPTION_ID);
+
+async function isProcessingJobActive() {
+    for await (const execution of jobsClient.jobsExecutions.list(
+            AZURE_RESOURCE_GROUP, AZURE_PROCESSING_JOB_NAME)) {
+        if (['Running', 'Processing'].includes(execution.status)) return true;
+    }
+    return false;
+}
+
+async function startProcessingJob() {
+    if (await isProcessingJobActive()) return true;  // podejmie nową sesję
+    const poller = await jobsClient.jobs.beginStart(
+        AZURE_RESOURCE_GROUP, AZURE_PROCESSING_JOB_NAME);
+    poller.pollUntilDone().catch(err => console.error(err.message));
+    return true;
+}
+\end{lstlisting}
+
+Następnie bot co 20~sekund odczytuje plik stanu sesji
+(\cref{lst:bot:poll}). Gdy stan zmieni się na \texttt{transcribed}, wysyła na
+kanał informację o~zakończeniu transkrypcji. Gdy zmieni się na \texttt{done},
+pobiera plik z~notatkami i~publikuje go jako załącznik. Stan \texttt{error}
+powoduje wysłanie komunikatu z~opisem błędu.
+
+Bot obsługuje także sytuację, w~której zadanie zakończy się, zanim sesja
+zostanie przetworzona, np.~gdy nowa sesja pojawiła się, kiedy orkiestrator
+był już w~fazie generowania notatek, albo gdy wykonanie przekroczyło limit
+czasu. Co 5~minut bot sprawdza, czy zadanie nadal działa, a~jeśli nie,
+a~sesja wciąż oczekuje na przetworzenie, uruchamia je ponownie. Liczba
+takich ponowień jest ograniczona do dwóch, aby uniknąć niekontrolowanych
+kosztów w~razie powtarzającego się błędu.
+
+\begin{lstlisting}[language=JavaScript,
+  caption={Monitorowanie stanu sesji (uproszczony fragment pliku \texttt{bot.js})},
+  label={lst:bot:poll}]
+const interval = setInterval(async () => {
+    const status = await readSessionStatus(sessionId);
+    if (!status) return;
+
+    if (status.status === 'done') {
+        clearInterval(interval);
+        const notes = await downloadBlobToBuffer(status.notes_blob);
+        const file = new AttachmentBuilder(notes,
+            { name: 'notatki_z_sesji.md' });
+        await channel.send({ content: 'Notatki z sesji gotowe!',
+                             files: [file] });
+        return;
+    }
+    if (status.status === 'error') {
+        clearInterval(interval);
+        await channel.send(`Błąd podczas przetwarzania: ${status.error}`);
+        return;
+    }
+    if (PENDING_STATUSES.includes(status.status)
+            && Date.now() - lastJobCheck > JOB_CHECK_INTERVAL_MS) {
+        lastJobCheck = Date.now();
+        if (!(await isProcessingJobActive())
+                && jobRestarts < MAX_JOB_RESTARTS) {
+            jobRestarts += 1;
+            await startProcessingJob();
+        }
+    }
+}, POLL_INTERVAL_MS);
+\end{lstlisting}
+
+Przykładowy przebieg sesji z~punktu widzenia użytkownika przedstawiono na
+\cref{fig:discord}.
+
+% TODO: wstaw zrzut ekranu z kanału Discord (komendy !start/!stop,
+% komunikaty bota i załączony plik z notatkami).
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][4cm][c]{0.8\textwidth}{\centering
+    \textit{Miejsce na zrzut ekranu z~kanału Discord}}}
+  \caption{Obsługa sesji z~perspektywy użytkownika. Opracowanie własne.}
+  \label{fig:discord}
+\end{figure}

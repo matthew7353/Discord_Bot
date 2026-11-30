@@ -33,6 +33,24 @@
 \newcommand{\QQ}{\mathbb{Q}} % liczby wymierne
 \newcommand{\RR}{\mathbb{R}} % liczby rzeczywiste
 
+% Diagramy (rysunek architektury w rozdziale 3)
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta}
+
+% Język JavaScript dla pakietu listings (nie ma go w standardzie)
+\lstdefinelanguage{JavaScript}{
+  keywords={async, await, break, case, catch, class, const, continue,
+            default, else, export, false, finally, for, function, if,
+            import, in, let, new, null, of, require, return, switch, this,
+            throw, true, try, typeof, undefined, var, while},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]',
+  morestring=[b]",
+  morestring=[b]`
+}
+
 % Korzystamy z pakietów amsmath oraz amsthm
 \newtheorem{theorem}{Twierdzenie}[chapter]
 \newtheorem{lemma}{Lemat}[chapter]
@@ -78,11 +96,10 @@
 %% \include{chapters/wstep} %% przykładowy wstęp z szablonu (odpięty)
 \include{chapters/01_wstep}
 \include{chapters/02_przeglad}
-%% \include{chapters/Rodzial01}
-%% \include{chapters/Rodzial02}
-%% ...
-%% \include{chapters/RodzialXX}
-\include{chapters/info} %% Tu jest kilka przykładów
+\include{chapters/03_implementacja}
+\include{chapters/04_testy}
+\include{chapters/05_podsumowanie}
+%% \include{chapters/info} %% przykładowy rozdział z szablonu (odpięty)
 
 %% TU WYWOŁUJEMY BIBLIOGRAFIĘ
 %% ZRÓDŁO ZOSTAŁO USTAWIONE POLECENIEM \addbibresource
@@ -100,8 +117,8 @@
 %% odkomentuj potrzebne spisy 
 %% (zastanów się, czy są Ci one potrzebne)
  
-%\listoffigures
-%\listoftables
-%\lstlistoflistings
+\listoffigures
+\listoftables
+\lstlistoflistings
 
 \end{document}
