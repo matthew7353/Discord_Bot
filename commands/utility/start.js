@@ -3,6 +3,7 @@ const { joinVoiceChannel, EndBehaviorType } = require('@discordjs/voice');
 const prism = require('prism-media');
 const fs = require('node:fs');
 const path = require('node:path');
+require('../../shared_data')
 
 module.exports = {
 	data: new SlashCommandBuilder().setName('start').setDescription('Starts recording of the session'),
@@ -10,11 +11,11 @@ module.exports = {
         const voiceChannel = interaction.member.voice.channel;
         if (!voiceChannel) return await interaction.reply('Wejdź na kanał głosowy!');
 
-        global.currentSessionId = Date.now().toString();
-        global.sessionChannel = interaction.channel;
-        global.pendingUploads = 0;
-        global.uploadedFiles = 0;
-        global.stopRequested = false;
+        currentSessionId = Date.now().toString();
+        sessionChannel = interaction.channel;
+        pendingUploads = 0;
+        uploadedFiles = 0;
+        stopRequested = false;
 
         currentConnection = joinVoiceChannel({
             channelId: voiceChannel.id,
@@ -38,7 +39,7 @@ module.exports = {
                 return;
             }
 
-            const user = global.client.users.cache.get(userId);
+            const user = client.users.cache.get(userId);
             // transcribe.py parsuje nazwę jako audio_<user>_<timestamp>.pcm (split po "_"),
             // więc nick nie może zawierać "_" ani znaków niebezpiecznych w ścieżce.
             const userName = (user ? user.username : userId).replace(/[^A-Za-z0-9.-]/g, '-');
@@ -50,7 +51,7 @@ module.exports = {
 
             console.log(`[START] 🎙️ Nagrywanie dla: ${userName}`);
 
-            global.pendingUploads += 1;
+            pendingUploads += 1;
 
             const fileStream = fs.createWriteStream(localFilename);
             // Bez tego handlera błąd zapisu (np. write after end) wywaliłby cały proces.
@@ -59,13 +60,13 @@ module.exports = {
             fileStream.on('finish', async () => {
                 try {
                     await uploadFileToAzure(localFilename, blobName);
-                    global.uploadedFiles += 1;
+                    uploadedFiles += 1;
                 } catch (error) {
                     console.error(`[AZURE BŁĄD] ❌ Krytyczny błąd wysyłki: ${error.message}`);
                 } finally {
-                    global.pendingUploads -= 1;
-                    if (global.stopRequested && global.pendingUploads === 0) {
-                        finalizeSession(sessionId, global.sessionChannel, global.uploadedFiles);
+                    pendingUploads -= 1;
+                    if (stopRequested && pendingUploads === 0) {
+                        finalizeSession(sessionId, sessionChannel, uploadedFiles);
                     }
                 }
             });
@@ -78,18 +79,18 @@ module.exports = {
 
             audioStream.pipe(opusDecoder).pipe(fileStream);
 
-            global.activeRecordings.set(userId, { audioStream, fileStream, userName, stopTimeout: null });
+            activeRecordings.set(userId, { audioStream, fileStream, userName, stopTimeout: null });
         });
 
         receiver.speaking.on('end', (userId) => {
-            const rec = global.activeRecordings.get(userId);
+            const rec = activeRecordings.get(userId);
             if (!rec) return;
 
             rec.stopTimeout = setTimeout(() => {
                 console.log(`[CISZA] 🛑 3s u ${rec.userName} -> Zamykam.`);
                 if (rec.audioStream && !rec.audioStream.destroyed) rec.audioStream.destroy();
                 if (rec.fileStream) rec.fileStream.end();
-                global.activeRecordings.delete(userId);
+                activeRecordings.delete(userId);
             }, 3000);
         });
     }

@@ -1,4 +1,5 @@
 require('dotenv').config();
+require('./shared_data');
 const { Client, Collection, Events, MessageFlags, GatewayIntentBits, AttachmentBuilder } = require('discord.js');
 const { joinVoiceChannel, EndBehaviorType } = require('@discordjs/voice');
 const { BlobServiceClient } = require('@azure/storage-blob');
@@ -46,7 +47,7 @@ const PENDING_STATUSES = ['recorded', 'processing', 'transcribed'];
 // Statusy wykonania joba oznaczające, że wciąż działa.
 const ACTIVE_EXECUTION_STATES = ['Running', 'Processing'];
 
-global.client = new Client({
+client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildVoiceStates,
@@ -55,16 +56,16 @@ global.client = new Client({
     ],
 });
 
-global.activeRecordings = new Map();
+activeRecordings = new Map();
 let currentConnection = null;
 const recordingsDir = path.join(__dirname, 'recordings');
 
 // --- SESSION STATE ---
-global.currentSessionId = null;
-global.sessionChannel = null;
-global.pendingUploads = 0;
-global.uploadedFiles = 0;
-global.stopRequested = false;
+currentSessionId = null;
+sessionChannel = null;
+pendingUploads = 0;
+uploadedFiles = 0;
+stopRequested = false;
 
 if (!fs.existsSync(recordingsDir)) fs.mkdirSync(recordingsDir, { recursive: true });
 
