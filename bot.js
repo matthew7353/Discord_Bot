@@ -7,7 +7,7 @@ const { ContainerAppsAPIClient } = require('@azure/arm-appcontainers');
 const fs = require('node:fs');
 const path = require('node:path');
 const prism = require('prism-media');
-const shared = require('../../shared_data')
+const shared = require('./shared_data')
 
 // --- AZURE STORAGE CONFIG ---
 // Ten sam kontener co AZURE_STORAGE_CONTAINER w jobie (orchestrator.py).
@@ -67,7 +67,7 @@ pendingUploads = 0;
 uploadedFiles = 0;
 stopRequested = false;
 
-if (!fs.existsSync(recordingsDir)) fs.mkdirSync(recordingsDir, { recursive: true });
+if (!fs.existsSync(shared.recordingsDir)) fs.mkdirSync(shared.recordingsDir, { recursive: true });
 
 // ---------- Blob helpers ----------
 
