@@ -1,11 +1,11 @@
 require('dotenv').config();
-const { Client, GatewayIntentBits, AttachmentBuilder } = require('discord.js');
+const { Client, Collection, Events, MessageFlags, GatewayIntentBits, AttachmentBuilder } = require('discord.js');
 const { joinVoiceChannel, EndBehaviorType } = require('@discordjs/voice');
 const { BlobServiceClient } = require('@azure/storage-blob');
 const { ManagedIdentityCredential } = require('@azure/identity');
 const { ContainerAppsAPIClient } = require('@azure/arm-appcontainers');
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const path = require('node:path');
 const prism = require('prism-media');
 
 // --- AZURE STORAGE CONFIG ---
@@ -46,7 +46,7 @@ const PENDING_STATUSES = ['recorded', 'processing', 'transcribed'];
 // Statusy wykonania joba oznaczające, że wciąż działa.
 const ACTIVE_EXECUTION_STATES = ['Running', 'Processing'];
 
-const client = new Client({
+global.client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildVoiceStates,
@@ -55,16 +55,16 @@ const client = new Client({
     ],
 });
 
-const activeRecordings = new Map();
+global.activeRecordings = new Map();
 let currentConnection = null;
 const recordingsDir = path.join(__dirname, 'recordings');
 
 // --- SESSION STATE ---
-let currentSessionId = null;
-let sessionChannel = null;
-let pendingUploads = 0;
-let uploadedFiles = 0;
-let stopRequested = false;
+global.currentSessionId = null;
+global.sessionChannel = null;
+global.pendingUploads = 0;
+global.uploadedFiles = 0;
+global.stopRequested = false;
 
 if (!fs.existsSync(recordingsDir)) fs.mkdirSync(recordingsDir, { recursive: true });
 
@@ -246,14 +246,51 @@ function pollSessionCompletion(sessionId, channel) {
 
 // ---------- Discord events ----------
 
-client.once('ready', () => {
-    console.log(`✅ Zalogowano jako: ${client.user.tag}`);
-    console.log(`☁️ Azure gotowy.`);
-});
+//client.once('ready', () => {
+//    console.log(`✅ Zalogowano jako: ${client.user.tag}`);
+//    console.log(`☁️ Azure gotowy.`);
+//});
+
+client.commands = new Collection();
+
+// -------- Adding commands to client --------
+
+const foldersPath = path.join(__dirname, 'commands');
+const commandFolders = fs.readdirSync(foldersPath);
+
+for (const folder of commandFolders) {
+	const commandsPath = path.join(foldersPath, folder);
+	const commandFiles = fs.readdirSync(commandsPath).filter((file) => file.endsWith('.js'));
+	for (const file of commandFiles) {
+		const filePath = path.join(commandsPath, file);
+		const command = require(filePath);
+		// Set a new item in the Collection with the key as the command name and the value as the exported module
+		if ('data' in command && 'execute' in command) {
+			client.commands.set(command.data.name, command);
+		} else {
+			console.log(`[WARNING] The command at ${filePath} is missing a required "data" or "execute" property.`);
+		}
+	}
+}
+
+// -------- Adding listeners to client ---------
+
+const eventsPath = path.join(__dirname, 'events');
+const eventFiles = fs.readdirSync(eventsPath).filter((file) => file.endsWith('.js'));
+
+for (const file of eventFiles) {
+	const filePath = path.join(eventsPath, file);
+	const event = require(filePath);
+	if (event.once) {
+		client.once(event.name, (...args) => event.execute(...args));
+	} else {
+		client.on(event.name, (...args) => event.execute(...args));
+	}
+}
 
 client.on('messageCreate', async (message) => {
     if (!message.guild || message.author.bot) return;
-
+/*
     if (message.content === '!start' || message.content === '!record') {
         const voiceChannel = message.member.voice.channel;
         if (!voiceChannel) return message.reply('Wejdź na kanał głosowy!');
@@ -337,7 +374,8 @@ client.on('messageCreate', async (message) => {
                 activeRecordings.delete(userId);
             }, 3000);
         });
-    }
+    } 
+*/
 
     if (message.content === '!stop') {
         if (currentConnection) {

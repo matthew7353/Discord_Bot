@@ -89,3 +89,8 @@ pm2 status
 pm2 logs discord-bot
 pm2 stop discord-bot
 ```
+
+
+## Links
+
+https://discordjs.guide/legacy/app-creation/handling-commands
