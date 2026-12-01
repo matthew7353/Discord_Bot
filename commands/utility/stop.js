@@ -28,7 +28,7 @@ module.exports = {
             // If every file already finished uploading, finalize immediately.
             // Otherwise the last fileStream 'finish' handler will do it.
             if (shared.pendingUploads === 0) {
-                main.bar(sessionId, channel, uploadedFiles);
+                main.bar(sessionId, channel, shared.uploadedFiles);
             }
         }
     }
