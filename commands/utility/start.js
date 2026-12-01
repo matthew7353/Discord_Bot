@@ -67,7 +67,7 @@ module.exports = {
                 } finally {
                     shared.pendingUploads -= 1;
                     if (shared.stopRequested && shared.pendingUploads === 0) {
-                        finalizeSession(sessionId, shared.sessionChannel, shared.uploadedFiles);
+                        main.bar(sessionId, shared.sessionChannel, shared.uploadedFiles);
                     }
                 }
             });
