@@ -1,0 +1,425 @@
+\chapter{Projekt systemu}
+\label{chap:projekt}
+
+% UWAGA: szkic-punkt odniesienia. Rozdział opisuje założenia i decyzje
+% projektowe; sposób ich realizacji w kodzie opisano w rozdziale
+% \ref{chap:implementacja}.
+
+W~rozdziale przedstawiono projekt systemu. Najpierw określono wymagania
+stawiane rozwiązaniu, a~następnie opisano jego architekturę, model danych
+i~sposób śledzenia stanu sesji, podział przetwarzania pomiędzy agentów
+\acs{ai} oraz rozważane warianty wdrożenia części przetwarzającej w~chmurze
+Azure.
+
+%=====================================================================
+\section{Wymagania}
+\label{sec:proj:wymagania}
+
+Na podstawie celu pracy oraz analizy przeprowadzonej w~\cref{chap:przeglad}
+sformułowano wymagania funkcjonalne systemu:
+\begin{itemize}
+  \item system rozpoczyna i~kończy nagrywanie na komendę wpisaną przez
+        użytkownika na kanale tekstowym serwera Discord,
+  \item system nagrywa wypowiedzi każdego uczestnika rozmowy na osobnej
+        ścieżce,
+  \item system tworzy transkrypcję rozmowy w~języku polskim, w~której każda
+        wypowiedź jest przypisana do mówcy, a~wypowiedzi są ułożone
+        chronologicznie,
+  \item system generuje na podstawie transkrypcji notatki o~stałej
+        strukturze: podsumowanie sesji, kluczowe informacje na przyszłość
+        oraz otwarte wątki,
+  \item system informuje użytkownika o~postępie przetwarzania i~publikuje
+        gotowe notatki na kanale tekstowym, z~którego wydano komendę.
+\end{itemize}
+
+Sformułowano również wymagania niefunkcjonalne:
+\begin{itemize}
+  \item \textbf{koszt} -- zasoby z~kartą graficzną są wykorzystywane tylko
+        w~czasie przetwarzania, a~stale działające elementy systemu są możliwie
+        tanie,
+  \item \textbf{prywatność} -- nagrania i~transkrypcje są przetwarzane
+        wyłącznie w~ramach własnej subskrypcji Azure, bez przesyłania ich do
+        zewnętrznych usług \acs{ai},
+  \item \textbf{niezawodność} -- przerwanie przetwarzania nie powoduje utraty
+        nagrań, a~przerwana sesja może zostać przetworzona ponownie,
+  \item \textbf{obsługa długich sesji} -- system przetwarza nagrania trwające
+        kilka godzin,
+  \item \textbf{łatwość użycia} -- obsługa systemu nie wymaga od uczestników
+        instalowania oprogramowania ani znajomości usług chmurowych,
+  \item \textbf{bezpieczeństwo} -- w~kodzie aplikacji nie są przechowywane
+        hasła ani klucze dostępu do zarządzania zasobami Azure.
+\end{itemize}
+
+%=====================================================================
+\section{Architektura systemu}
+\label{sec:proj:architektura}
+
+System składa się z~dwóch części, które nie komunikują się ze sobą
+bezpośrednio, lecz wyłącznie przez wspólny kontener w~usłudze Azure Blob
+Storage (\cref{fig:architektura}). Pierwszą częścią jest bot Discord,
+działający stale na maszynie wirtualnej serii~B. Odpowiada on za obsługę
+komend użytkownika, nagrywanie rozmowy, przesłanie nagrań do chmury,
+uruchomienie przetwarzania i~opublikowanie gotowych notatek. Drugą częścią
+jest moduł przetwarzający, uruchamiany tylko na czas przetwarzania nagrań.
+Zawiera on agentów odpowiedzialnych za transkrypcję i~generowanie notatek
+oraz moduł orkiestrujący, który kieruje ich pracą.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+      node distance=1.1cm and 1.6cm,
+      box/.style={draw, rounded corners, align=center, minimum width=3.2cm,
+                  minimum height=1.0cm, font=\small},
+      arr/.style={-Stealth, thick}]
+    \node[box] (discord) {Discord\\(kanał głosowy\\i~tekstowy)};
+    \node[box, right=of discord] (bot) {Bot\\(Node.js, \acs{vm} serii~B)};
+    \node[box, right=of bot] (blob) {Azure Blob Storage\\(nagrania, stan,\\wyniki)};
+    \node[box, below=1.6cm of blob] (job) {Moduł przetwarzający\\(Whisper, Ollama,\\orkiestrator)};
+    \node[box, below=1.6cm of bot] (arm) {Azure Resource\\Manager};
+    \draw[arr] (discord) -- node[above, font=\scriptsize]{audio} (bot);
+    \draw[arr, transform canvas={yshift=-3mm}] (bot) -- node[below, font=\scriptsize]{notatki} (discord);
+    \draw[arr, transform canvas={yshift=2mm}] (bot) -- node[above, font=\scriptsize]{.pcm, stan} (blob);
+    \draw[arr, transform canvas={yshift=-2mm}] (blob) -- node[below, font=\scriptsize]{notes.md} (bot);
+    \draw[arr] (bot) -- node[left, font=\scriptsize]{start} (arm);
+    \draw[arr] (arm.east) -- node[below=2pt, font=\scriptsize, align=center]{uruchomienie\\zadania} (arm.east -| job.west);
+    \draw[arr, transform canvas={xshift=2mm}] (job) -- node[right, font=\scriptsize]{wyniki, stan} (blob);
+    \draw[arr, transform canvas={xshift=-2mm}] (blob) -- node[left, font=\scriptsize]{nagrania} (job);
+  \end{tikzpicture}
+  \caption{Architektura systemu. Rysunek opracowany samodzielnie.}
+  \label{fig:architektura}
+\end{figure}
+
+Przebieg obsługi jednej sesji wygląda następująco. Użytkownik wpisuje na
+kanale tekstowym komendę \texttt{!start}, a~bot dołącza do kanału głosowego,
+na którym ten użytkownik się znajduje, i~zaczyna nagrywać każdego uczestnika
+osobno. Fragmenty nagrań są na bieżąco przesyłane do Blob Storage. Po
+komendzie \texttt{!stop} bot rozłącza się, czeka na zakończenie przesyłania
+plików, zapisuje stan sesji i~uruchamia moduł przetwarzający. Moduł ten
+pobiera nagrania, tworzy transkrypcję i~notatki, a~wyniki zapisuje z~powrotem
+w~Blob Storage. Bot co kilkanaście sekund sprawdza stan sesji i~po jego
+zmianie na \texttt{done} publikuje notatki na kanale tekstowym.
+
+Taki podział ma kilka zalet. Komponent działający stale wymaga bardzo
+niewielkich zasobów, więc może pracować na jednej z~najtańszych maszyn
+wirtualnych. Kosztowny sprzęt z~kartą graficzną jest potrzebny tylko przez
+czas przetwarzania. Wymiana danych wyłącznie przez Blob Storage sprawia
+natomiast, że obie części można rozwijać i~wdrażać niezależnie, a~awaria
+jednej z~nich nie powoduje utraty danych drugiej.
+
+%=====================================================================
+\section{Model danych i~stan sesji}
+\label{sec:proj:dane}
+
+Wszystkie dane sesji są przechowywane w~jednym kontenerze Blob Storage, pod
+wspólnym prefiksem \texttt{sessions/<id\_sesji>/}. Strukturę katalogu sesji
+przedstawiono na \cref{lst:blob:struktura}. Pliki \texttt{.pcm} są usuwane
+po udanym przetworzeniu sesji, ponieważ stanowią zdecydowaną większość
+przechowywanych danych. Transkrypcja, notatki i~plik stanu zajmują
+pojedyncze kilobajty, więc są zachowywane do celów diagnostycznych.
+
+\begin{lstlisting}[caption={Struktura danych jednej sesji w~Blob Storage},
+  label={lst:blob:struktura}, numbers=none]
+audio-files/
+  sessions/
+    1762514000000/
+      audio_gracz1_1762514003512.pcm
+      audio_gracz2_1762514004120.pcm
+      ...
+      status.json        # stan sesji
+      transcript.txt     # transkrypcja (po etapie 1)
+      notes.md           # notatki (po etapie 2)
+\end{lstlisting}
+
+Postęp przetwarzania jest opisany w~pliku \texttt{status.json}, który pełni
+rolę prostej maszyny stanów współdzielonej przez bota i~moduł przetwarzający.
+Możliwe stany zestawiono w~\cref{tab:stany}. Bot tworzy plik w~stanie
+\texttt{recorded} po przesłaniu wszystkich nagrań, a~moduł przetwarzający
+zmienia stan w~miarę postępu prac. Przykładową zawartość pliku po
+zakończeniu przetwarzania przedstawiono na \cref{lst:status}.
+
+\begin{table}[htbp]
+  \caption{Stany sesji zapisywane w~pliku \texttt{status.json}}
+  \centering
+  \begin{tabular}{|l|p{6.5cm}|l|}
+    \hline
+    \textbf{Stan} & \textbf{Znaczenie} & \textbf{Ustawia} \\
+    \hline
+    \texttt{recorded}    & nagrania przesłane, sesja czeka na przetworzenie & bot \\
+    \texttt{processing}  & transkrypcja w~toku lub przerwana & orkiestrator \\
+    \texttt{transcribed} & transkrypcja zapisana, sesja czeka na notatki & orkiestrator \\
+    \texttt{done}        & notatki gotowe & orkiestrator \\
+    \texttt{error}       & błąd przetwarzania (opis w~polu \texttt{error}) & orkiestrator \\
+    \hline
+  \end{tabular}
+  \label{tab:stany}
+\end{table}
+
+\begin{lstlisting}[caption={Przykładowa zawartość pliku \texttt{status.json}},
+  label={lst:status}, numbers=none]
+{
+  "session_id": "1762514000000",
+  "status": "done",
+  "created_at": "2026-11-07T19:13:20.000Z",
+  "updated_at": "2026-11-07T20:41:05.512Z",
+  "notes_blob": "sessions/1762514000000/notes.md",
+  "notes_model": "gemma4:31b"
+}
+\end{lstlisting}
+
+Rozwiązanie oparte na pliku w~Blob Storage zamiast na bazie danych lub
+kolejce komunikatów zostało wybrane ze względu na prostotę. Obie części
+systemu i~tak korzystają z~Blob Storage, więc nie było potrzeby tworzenia
+i~opłacania kolejnej usługi. Przy jednej sesji przetwarzanej w~danym
+momencie nie występuje też ryzyko jednoczesnego zapisu tego samego pliku
+przez kilka procesów.
+
+%=====================================================================
+\section{Podział przetwarzania pomiędzy agentów AI}
+\label{sec:proj:agenci}
+
+Przetwarzanie nagrań zaprojektowano jako ciąg kroków wykonywanych przez
+trzech agentów \acs{ai} o~ściśle określonych rolach. Pracą agentów kieruje
+moduł orkiestrujący, który wybiera sesje do przetworzenia, wywołuje agentów
+w~ustalonej kolejności, przekazuje im dane i~zapisuje stan sesji
+(\cref{fig:agenci}). Role agentów zestawiono w~\cref{tab:agenci}.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+      node distance=0.7cm and 0.9cm,
+      box/.style={draw, rounded corners, align=center, minimum width=2.4cm,
+                  minimum height=1.0cm, font=\small},
+      data/.style={draw, dashed, align=center, minimum width=2.2cm,
+                   minimum height=0.8cm, font=\scriptsize},
+      arr/.style={-Stealth, thick}]
+    \node[data] (pcm) {nagrania\\\texttt{.pcm}};
+    \node[box, right=of pcm] (asr) {Agent\\transkrypcji};
+    \node[data, right=of asr] (tr) {transkrypcja\\(fragmenty)};
+    \node[box, right=of tr] (sum) {Agent\\streszczający};
+    \node[data, below=of sum] (st) {streszczenia\\fragmentów};
+    \node[box, left=of st] (red) {Agent\\redagujący};
+    \node[data, left=of red] (notes) {notatki\\\texttt{notes.md}};
+    \draw[arr] (pcm) -- (asr);
+    \draw[arr] (asr) -- (tr);
+    \draw[arr] (tr) -- (sum);
+    \draw[arr] (sum) -- (st);
+    \draw[arr] (st) -- (red);
+    \draw[arr] (red) -- (notes);
+  \end{tikzpicture}
+  \caption{Przepływ danych pomiędzy agentami. Rysunek opracowany samodzielnie.}
+  \label{fig:agenci}
+\end{figure}
+
+\begin{table}[htbp]
+  \caption{Role agentów \acs{ai} w~systemie}
+  \centering
+  \small
+  \begin{tabular}{|p{2.6cm}|p{2.6cm}|p{3.4cm}|p{3.4cm}|}
+    \hline
+    \textbf{Agent} & \textbf{Model} & \textbf{Wejście} & \textbf{Wyjście} \\
+    \hline
+    transkrypcji   & Whisper \texttt{large-v3}
+                   & nagrania uczestników ze znacznikami czasu
+                   & dialog z~oznaczeniem mówców \\
+    \hline
+    streszczający  & \acs{llm} (Gemma)
+                   & jeden fragment transkrypcji
+                   & robocze streszczenie fragmentu \\
+    \hline
+    redagujący     & \acs{llm} (Gemma)
+                   & wszystkie streszczenia fragmentów
+                   & notatki w~formacie Markdown \\
+    \hline
+  \end{tabular}
+  \label{tab:agenci}
+\end{table}
+
+Podział pracy na agenta streszczającego i~redagującego wynika z~ograniczonego
+rozmiaru okna kontekstowego modelu językowego. Transkrypcja kilkugodzinnej
+sesji nie mieści się w~nim w~całości, dlatego jest dzielona na fragmenty,
+streszczane niezależnie. Streszczenia są wielokrotnie krótsze od fragmentów,
+więc ich suma mieści się w~oknie kontekstowym i~może zostać przetworzona przez
+agenta redagującego w~jednym zapytaniu. Oddzielenie ról pozwala też nadać
+każdemu agentowi inne instrukcje: agent streszczający ma skupić się na
+wiernym wydobyciu faktów z~niedoskonałej transkrypcji, a~agent redagujący
+na spójności i~strukturze dokumentu końcowego.
+
+Obaj agenci wykorzystujący model językowy korzystają z~tego samego modelu,
+różniąc się jedynie instrukcjami systemowymi. Pozwala to uniknąć
+przechowywania i~ładowania kilku dużych modeli. Ponieważ karta graficzna ma
+ograniczoną pamięć, w~której nie zmieszczą się jednocześnie model Whisper
+i~model językowy, przyjęto, że moduł orkiestrujący wykonuje przetwarzanie
+w~dwóch fazach. W~pierwszej fazie transkrybowane są wszystkie oczekujące
+sesje, po czym model Whisper jest zwalniany z~pamięci. W~drugiej fazie
+generowane są notatki dla wszystkich sesji z~gotową transkrypcją.
+
+%=====================================================================
+\section{Przebieg obsługi sesji}
+\label{sec:proj:sekwencje}
+
+Współpracę elementów systemu w~czasie obsługi jednej sesji przedstawiono na
+dwóch diagramach sekwencji. Pierwszy z~nich (\cref{fig:seq:nagrywanie})
+obejmuje etap nagrywania, od komendy \texttt{!start} do zapisania stanu
+\texttt{recorded}. Drugi (\cref{fig:seq:przetwarzanie}) obejmuje etap
+przetwarzania, od uruchomienia zadania do opublikowania notatek na kanale
+tekstowym.
+
+Na etapie nagrywania bot reaguje na zdarzenia zgłaszane przez Discord.
+Każda wypowiedź uczestnika jest dekodowana i~zapisywana do osobnego pliku,
+który po 3~sekundach ciszy jest zamykany i~przesyłany do Blob Storage. Po
+komendzie \texttt{!stop} bot rozłącza się z~kanału, czeka na zakończenie
+przesyłania wszystkich plików i~dopiero wtedy zapisuje plik stanu sesji.
+
+\begin{figure}[htbp]
+  \centering
+  \small
+  \begin{sequencediagram}
+    \newinst{u}{Użytkownik}
+    \newinst[1.6]{d}{Discord}
+    \newinst[3.4]{b}{Bot}
+    \newinst[2.6]{s}{Blob Storage}
+
+    % UWAGA: komunikaty rysowane są makrem \smess (zdefiniowanym
+    % w main.tex) zamiast \mess z pgf-umlsd, który nie obsługuje
+    % kropek, nawiasów ani poleceń LaTeX-a w etykiecie.
+    \smess{u}{\texttt{!start}}{d}
+    \smess{d}{wiadomość}{b}
+    \smess{b}{dołączenie do kanału głosowego}{d}
+    \begin{sdblock}{pętla}{dla każdej wypowiedzi uczestnika}
+      \smess{d}{\texttt{speaking.start} (Opus)}{b}
+      \begin{callself}{b}{dekodowanie do PCM, zapis pliku}{}
+      \end{callself}
+      \smess{d}{\texttt{speaking.end}}{b}
+      \begin{callself}{b}{3 s ciszy: zamknięcie pliku}{}
+      \end{callself}
+      \smess{b}{plik \texttt{.pcm}}{s}
+    \end{sdblock}
+    \smess{u}{\texttt{!stop}}{d}
+    \smess{d}{wiadomość}{b}
+    \smess{b}{rozłączenie z~kanału}{d}
+    \begin{callself}{b}{oczekiwanie na przesłanie plików}{}
+    \end{callself}
+    \smess{b}{\texttt{status.json} (\texttt{recorded})}{s}
+  \end{sequencediagram}
+  \caption{Diagram sekwencji etapu nagrywania sesji. Rysunek opracowany
+           samodzielnie.}
+  \label{fig:seq:nagrywanie}
+\end{figure}
+
+Na etapie przetwarzania bot najpierw sprawdza, czy zadanie przetwarzające
+już działa, i~tylko w~przeciwnym razie zleca jego uruchomienie przez Azure
+Resource Manager. Moduł orkiestrujący wyszukuje sesje oczekujące
+w~Blob Storage, wywołuje kolejno agentów \acs{ai} i~po każdej fazie zapisuje
+wyniki oraz nowy stan sesji. Bot w~tym czasie co 20~sekund odczytuje plik
+stanu. Gdy stan zmieni się na \texttt{done}, pobiera notatki i~publikuje je
+na kanale tekstowym. Dla przejrzystości na diagramie pominięto sytuacje
+wyjątkowe, takie jak stan \texttt{error} czy ponowne uruchomienie zadania.
+
+\begin{figure}[htbp]
+  \centering
+  \small
+  \resizebox{\textwidth}{!}{%
+  \begin{sequencediagram}
+    \newinst{d}{Discord}
+    \newinst[1.6]{b}{Bot}
+    \newinst[1.6]{a}{\shortstack{Azure Resource\\Manager}}
+    \newinst[1.6]{o}{Orkiestrator}
+    \newinst[2.2]{g}{Agenci \acs{ai}}
+    \newinst[2.6]{s}{\shortstack{Blob\\Storage}}
+
+    \begin{call}{b}{czy zadanie działa?}{a}{nie}
+    \end{call}
+    \smess{b}{uruchom zadanie}{a}
+    \smess{a}{start kontenera}{o}
+    \begin{call}{o}{sesje \texttt{recorded}}{s}{lista sesji}
+    \end{call}
+    \smess{o}{stan \texttt{processing}}{s}
+    \begin{call}{o}{transkrypcja}{g}{dialog}
+      \begin{call}{g}{pobranie nagrań}{s}{pliki \texttt{.pcm}}
+      \end{call}
+    \end{call}
+    \smess{o}{\texttt{transcript.txt}, stan \texttt{transcribed}}{s}
+    \begin{call}{o}{streszczenia i~redakcja}{g}{notatki}
+    \end{call}
+    \smess{o}{\texttt{notes.md}, stan \texttt{done}}{s}
+    \smess{o}{usunięcie plików \texttt{.pcm}}{s}
+    \begin{sdblock}{pętla}{co 20 s, do zmiany stanu na \texttt{done}}
+      \begin{call}{b}{odczyt \texttt{status.json}}{s}{stan sesji}
+      \end{call}
+    \end{sdblock}
+    \begin{call}{b}{pobranie \texttt{notes.md}}{s}{notatki}
+    \end{call}
+    \smess{b}{plik z~notatkami}{d}
+  \end{sequencediagram}}
+  \caption{Diagram sekwencji etapu przetwarzania sesji. Rysunek opracowany
+           samodzielnie.}
+  \label{fig:seq:przetwarzanie}
+\end{figure}
+
+W~rzeczywistości pętla odczytu stanu przez bota trwa przez cały czas
+przetwarzania, a~nie dopiero po jego zakończeniu. Bot informuje też
+użytkownika o~zakończeniu transkrypcji, gdy tylko odczyta stan
+\texttt{transcribed}.
+
+%=====================================================================
+\section{Warianty wdrożenia części przetwarzającej}
+\label{sec:proj:warianty}
+
+Zgodnie z~założeniami część przetwarzająca miała być uruchamiana tylko na
+czas przetwarzania nagrań. W~trakcie realizacji projektu rozważono dwa
+warianty jej wdrożenia, porównane w~\cref{tab:warianty}.
+
+W~wariancie pierwszym część przetwarzająca działa na osobnej maszynie
+wirtualnej, która jest domyślnie zatrzymana. Bot uruchamia ją po zakończeniu
+nagrania, a~maszyna po przetworzeniu oczekujących sesji sama się zatrzymuje
+i~zwalnia zasoby. W~wariancie drugim część przetwarzająca jest obrazem
+kontenera uruchamianym jako zadanie Azure Container Apps na bezserwerowej
+karcie graficznej. Zadanie kończy działanie po przetworzeniu sesji, a~opłaty
+są naliczane tylko za czas jego wykonania.
+
+\begin{table}[htbp]
+  \caption{Porównanie wariantów wdrożenia części przetwarzającej}
+  \centering
+  \small
+  \begin{tabular}{|p{3.6cm}|p{4.4cm}|p{4.4cm}|}
+    \hline
+    \textbf{Kryterium} & \textbf{Maszyna wirtualna serii~D}
+                       & \textbf{Zadanie Container Apps z~\acs{gpu}} \\
+    \hline
+    karta graficzna     & brak & NVIDIA T4, 16~GB \\
+    \hline
+    model \acs{asr}     & Whisper \texttt{medium} na procesorze
+                        & Whisper \texttt{large-v3} na \acs{gpu} \\
+    \hline
+    model \acs{llm}     & model w~usłudze chmurowej Ollamy
+                        & model lokalny w~kontenerze \\
+    \hline
+    przetwarzanie danych & część danych poza subskrypcją Azure
+                        & w~całości w~subskrypcji Azure \\
+    \hline
+    rozliczenie         & czas działania maszyny i~stały koszt dysku
+                        & czas wykonania zadania \\
+    \hline
+    zarządzanie         & system operacyjny, usługi, aktualizacje
+                        & tylko obraz kontenera \\
+    \hline
+  \end{tabular}
+  \label{tab:warianty}
+\end{table}
+
+% TODO: zweryfikuj powyższe powody (CPU, model "-cloud" w Ollamie,
+% limity GPU na subskrypcji studenckiej) z własnymi doświadczeniami
+% i dopisz rzeczywiste czasy/koszty.
+
+Wariant z~maszyną wirtualną został zrealizowany jako pierwszy i~działał
+poprawnie, ale miał istotne wady. Maszyna serii~D nie ma karty graficznej,
+więc transkrypcja była wykonywana na procesorze mniejszym modelem
+\texttt{medium}, a~mimo to trwała długo. Do generowania notatek
+wykorzystywano model językowy dostępny w~usłudze chmurowej Ollamy, czyli
+treść transkrypcji była przesyłana do zewnętrznego dostawcy, co naruszało
+wymaganie prywatności. Uruchomienie maszyny wirtualnej z~kartą graficzną
+rozwiązałoby te problemy, ale wymagałoby przydziału limitu na maszyny
+z~\acs{gpu}, a~start i~zatrzymanie całej maszyny trwają kilka minut. Dlatego
+jako wariant docelowy wybrano zadanie Azure Container Apps uruchamiane na
+bezserwerowym \acs{gpu}. Realizację obu wariantów opisano
+w~\cref{sec:impl:vm,sec:impl:job}.

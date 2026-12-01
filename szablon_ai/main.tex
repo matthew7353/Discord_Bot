@@ -36,6 +36,19 @@
 % Diagramy (rysunek architektury w rozdziale 3)
 \usepackage{tikz}
 \usetikzlibrary{positioning, arrows.meta}
+\usepackage{pgf-umlsd} % diagramy sekwencji (rozdział 3)
+% \smess = \mess z pgf-umlsd, ale bez tworzenia węzłów nazwanych treścią
+% komunikatu. Oryginał psuje się, gdy etykieta zawiera kropki, nawiasy
+% lub polecenia LaTeX-a (np. \texttt).
+\newcommand{\smess}[4][0]{
+  \stepcounter{seqlevel}
+  \path
+  (#2)+(0,-\theseqlevel*\unitfactor-0.7*\unitfactor) node (mess from) {};
+  \addtocounter{seqlevel}{#1}
+  \path
+  (#4)+(0,-\theseqlevel*\unitfactor-0.7*\unitfactor) node (mess to) {};
+  \draw[->,>=angle 60] (mess from) -- (mess to) node[midway, above] {#3};
+}
 
 % Język JavaScript dla pakietu listings (nie ma go w standardzie)
 \lstdefinelanguage{JavaScript}{
@@ -96,9 +109,10 @@
 %% \include{chapters/wstep} %% przykładowy wstęp z szablonu (odpięty)
 \include{chapters/01_wstep}
 \include{chapters/02_przeglad}
-\include{chapters/03_implementacja}
-\include{chapters/04_testy}
-\include{chapters/05_podsumowanie}
+\include{chapters/03_projekt}
+\include{chapters/04_implementacja}
+\include{chapters/05_testy}
+\include{chapters/06_podsumowanie}
 %% \include{chapters/info} %% przykładowy rozdział z szablonu (odpięty)
 
 %% TU WYWOŁUJEMY BIBLIOGRAFIĘ

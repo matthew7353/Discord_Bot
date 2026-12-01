@@ -116,11 +116,11 @@ przygotowanych instrukcji (ang.~\textit{prompts}) i~parametrów generowania.
 \section{Układ pracy}
 \label{sec:wstep:uklad}
 
-% UWAGA: opis rozdziałów odpowiada układowi z wzoru promotora
-% (Wprowadzenie, Implementacja, Testy, Podsumowanie). Popraw, jeśli
+% UWAGA: opis rozdziałów odpowiada aktualnemu podziałowi pracy
+% (Przegląd, Projekt, Implementacja, Testy, Podsumowanie). Popraw, jeśli
 % struktura pracy się zmieni.
 
-Praca składa się z~pięciu rozdziałów. W~rozdziale pierwszym przedstawiono
+Praca składa się z~sześciu rozdziałów. W~rozdziale pierwszym przedstawiono
 tematykę pracy, uzasadnienie wyboru zagadnienia oraz cel i~zakres pracy.
 
 Rozdział drugi stanowi wprowadzenie do zagadnień, na których opiera się
@@ -129,18 +129,24 @@ spotkań, rozwiązania pozwalające nagrywać rozmowy na platformie Discord oraz
 wykorzystane technologie: modele rozpoznawania mowy, duże modele językowe
 i~usługi chmury Microsoft Azure.
 
-W~rozdziale trzecim opisano implementację systemu. Przedstawiono jego
-architekturę, działanie bota nagrywającego rozmowy, sposób przechowywania
-danych i~śledzenia stanu sesji, moduły transkrypcji i~generowania notatek
-oraz konteneryzację i~wdrożenie w~chmurze. Omówiono również pierwotny wariant
-wdrożenia oparty na dwóch maszynach wirtualnych oraz powody przejścia na
-zadanie uruchamiane na bezserwerowym \acs{gpu}.
+W~rozdziale trzecim przedstawiono projekt systemu. Sformułowano w~nim
+wymagania funkcjonalne i~niefunkcjonalne, opisano architekturę systemu, model
+danych i~sposób śledzenia stanu sesji oraz podział przetwarzania pomiędzy
+agentów \acs{ai}. Porównano również dwa rozważane warianty wdrożenia części
+przetwarzającej: oparty na maszynie wirtualnej oraz oparty na zadaniu
+uruchamianym na bezserwerowym \acs{gpu}, i~uzasadniono wybór wariantu
+docelowego.
 
-Rozdział czwarty poświęcono testom systemu. Opisano w~nim sposób testowania
+W~rozdziale czwartym opisano implementację systemu: wykorzystane narzędzia,
+działanie bota nagrywającego rozmowy, moduły transkrypcji i~generowania
+notatek, moduł orkiestrujący, wdrożenie obu wariantów części przetwarzającej
+oraz integrację bota z~zadaniem przetwarzającym.
+
+Rozdział piąty poświęcono testom systemu. Opisano w~nim sposób testowania
 oraz wyniki dotyczące jakości transkrypcji i~notatek, czasu przetwarzania
 i~kosztów działania.
 
-Rozdział piąty zawiera podsumowanie pracy, ocenę stopnia realizacji celu,
+Rozdział szósty zawiera podsumowanie pracy, ocenę stopnia realizacji celu,
 ograniczenia przyjętego rozwiązania oraz możliwe kierunki jego dalszego
 rozwoju.
 
@@ -159,4 +165,4 @@ i~wstępu, które następnie zostały zredagowane przez autora.
 
 Należy też podkreślić, że modele sztucznej inteligencji (Whisper oraz Gemma)
 są częścią samego systemu będącego przedmiotem pracy. Ich zastosowanie
-opisano w~rozdziale trzecim.
+opisano w~rozdziałach trzecim i~czwartym.
