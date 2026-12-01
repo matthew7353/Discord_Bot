@@ -3,7 +3,8 @@ const { joinVoiceChannel, EndBehaviorType } = require('@discordjs/voice');
 const prism = require('prism-media');
 const fs = require('node:fs');
 const path = require('node:path');
-const shared = require('../../shared_data')
+const shared = require('../../shared_data');
+const main = require('../../bot');
 
 module.exports = {
 	data: new SlashCommandBuilder().setName('start').setDescription('Starts recording of the session'),
@@ -59,7 +60,7 @@ module.exports = {
 
             fileStream.on('finish', async () => {
                 try {
-                    await uploadFileToAzure(localFilename, blobName);
+                    await main.foo(localFilename, blobName);
                     shared.uploadedFiles += 1;
                 } catch (error) {
                     console.error(`[AZURE BŁĄD] ❌ Krytyczny błąd wysyłki: ${error.message}`);

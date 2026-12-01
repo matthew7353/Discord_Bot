@@ -47,7 +47,7 @@ const PENDING_STATUSES = ['recorded', 'processing', 'transcribed'];
 // Statusy wykonania joba oznaczające, że wciąż działa.
 const ACTIVE_EXECUTION_STATES = ['Running', 'Processing'];
 
-client = new Client({
+const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildVoiceStates,
@@ -55,6 +55,7 @@ client = new Client({
         GatewayIntentBits.MessageContent
     ],
 });
+shared.client = client;
 
 activeRecordings = new Map();
 let currentConnection = null;
@@ -70,15 +71,16 @@ stopRequested = false;
 if (!fs.existsSync(shared.recordingsDir)) fs.mkdirSync(shared.recordingsDir, { recursive: true });
 
 // ---------- Blob helpers ----------
-
-async function uploadFileToAzure(filePath, blobName) {
-    const blockBlobClient = containerClient.getBlockBlobClient(blobName);
-    console.log(`[AZURE] ⬆️ Próba wysłania: ${blobName}`);
-    const uploadBlobResponse = await blockBlobClient.uploadFile(filePath);
-    console.log(`[AZURE] ✅ Wysłano! RequestId: ${uploadBlobResponse.requestId}`);
-    if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-        console.log(`[LOCAL] 🗑️ Usunięto: ${path.basename(filePath)}`);
+module.exports = {
+    foo: async function uploadFileToAzure(filePath, blobName) {
+        const blockBlobClient = containerClient.getBlockBlobClient(blobName);
+        console.log(`[AZURE] ⬆️ Próba wysłania: ${blobName}`);
+        const uploadBlobResponse = await blockBlobClient.uploadFile(filePath);
+        console.log(`[AZURE] ✅ Wysłano! RequestId: ${uploadBlobResponse.requestId}`);
+        if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+            console.log(`[LOCAL] 🗑️ Usunięto: ${path.basename(filePath)}`);
+        }
     }
 }
 
