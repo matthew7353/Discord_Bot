@@ -1,5 +1,4 @@
 require('dotenv').config();
-require('./shared_data');
 const { Client, Collection, Events, MessageFlags, GatewayIntentBits, AttachmentBuilder } = require('discord.js');
 const { joinVoiceChannel, EndBehaviorType } = require('@discordjs/voice');
 const { BlobServiceClient } = require('@azure/storage-blob');
@@ -8,6 +7,7 @@ const { ContainerAppsAPIClient } = require('@azure/arm-appcontainers');
 const fs = require('node:fs');
 const path = require('node:path');
 const prism = require('prism-media');
+const shared = require('../../shared_data')
 
 // --- AZURE STORAGE CONFIG ---
 // Ten sam kontener co AZURE_STORAGE_CONTAINER w jobie (orchestrator.py).
@@ -58,7 +58,7 @@ client = new Client({
 
 activeRecordings = new Map();
 let currentConnection = null;
-const recordingsDir = path.join(__dirname, 'recordings');
+shared.recordingsDir = path.join(__dirname, 'recordings');
 
 // --- SESSION STATE ---
 currentSessionId = null;

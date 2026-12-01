@@ -1,9 +1,11 @@
 module.exports = {
-    client,
-    currentSessionId,
-    sessionChannel,
-    pendingUploads,
-    uploadedFiles,
-    stopRequested,
-    activeRecordings,
+    client: null,
+    currentConnection: null,
+    currentSessionId: null,
+    sessionChannel: null,
+    pendingUploads: 0,
+    uploadedFiles: 0,
+    stopRequested: false,
+    activeRecordings: new Map(),
+    recordingsDir: '',
 };

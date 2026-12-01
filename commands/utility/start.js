@@ -3,7 +3,7 @@ const { joinVoiceChannel, EndBehaviorType } = require('@discordjs/voice');
 const prism = require('prism-media');
 const fs = require('node:fs');
 const path = require('node:path');
-require('../../shared_data')
+const shared = require('../../shared_data')
 
 module.exports = {
 	data: new SlashCommandBuilder().setName('start').setDescription('Starts recording of the session'),
@@ -11,47 +11,47 @@ module.exports = {
         const voiceChannel = interaction.member.voice.channel;
         if (!voiceChannel) return await interaction.reply('Wejdź na kanał głosowy!');
 
-        currentSessionId = Date.now().toString();
-        sessionChannel = interaction.channel;
-        pendingUploads = 0;
-        uploadedFiles = 0;
-        stopRequested = false;
+        shared.currentSessionId = Date.now().toString();
+        shared.sessionChannel = interaction.channel;
+        shared.pendingUploads = 0;
+        shared.uploadedFiles = 0;
+        shared.stopRequested = false;
 
-        currentConnection = joinVoiceChannel({
+        shared.currentConnection = joinVoiceChannel({
             channelId: voiceChannel.id,
             guildId: interaction.guild.id,
             adapterCreator: interaction.guild.voiceAdapterCreator,
             selfDeaf: false,
         });
-        currentConnection.on('error', (err) => console.error(`[VOICE BŁĄD] ${err.message}`));
+        shared.currentConnection.on('error', (err) => console.error(`[VOICE BŁĄD] ${err.message}`));
 
 
         interaction.reply(
-            `🎤 Nasłuchuję na **${voiceChannel.name}**. (sesja: ${currentSessionId})`
+            `🎤 Nasłuchuję na **${voiceChannel.name}**. (sesja: ${shared.currentSessionId})`
     	);
 
-        const receiver = currentConnection.receiver;
+        const receiver = shared.currentConnection.receiver;
 
         receiver.speaking.on('start', (userId) => {
-            if (activeRecordings.has(userId)) {
-                const existing = activeRecordings.get(userId);
+            if (shared.activeRecordings.has(userId)) {
+                const existing = shared.activeRecordings.get(userId);
                 if (existing.stopTimeout) clearTimeout(existing.stopTimeout);
                 return;
             }
 
-            const user = client.users.cache.get(userId);
+            const user = shared.client.users.cache.get(userId);
             // transcribe.py parsuje nazwę jako audio_<user>_<timestamp>.pcm (split po "_"),
             // więc nick nie może zawierać "_" ani znaków niebezpiecznych w ścieżce.
             const userName = (user ? user.username : userId).replace(/[^A-Za-z0-9.-]/g, '-');
 
-            const sessionId = currentSessionId;
+            const sessionId = shared.currentSessionId;
             const timestamp = Date.now();
-            const localFilename = path.join(recordingsDir, `audio_${userName}_${timestamp}.pcm`);
+            const localFilename = path.join(shared.recordingsDir, `audio_${userName}_${timestamp}.pcm`);
             const blobName = `sessions/${sessionId}/audio_${userName}_${timestamp}.pcm`;
 
             console.log(`[START] 🎙️ Nagrywanie dla: ${userName}`);
 
-            pendingUploads += 1;
+            shared.pendingUploads += 1;
 
             const fileStream = fs.createWriteStream(localFilename);
             // Bez tego handlera błąd zapisu (np. write after end) wywaliłby cały proces.
@@ -60,13 +60,13 @@ module.exports = {
             fileStream.on('finish', async () => {
                 try {
                     await uploadFileToAzure(localFilename, blobName);
-                    uploadedFiles += 1;
+                    shared.uploadedFiles += 1;
                 } catch (error) {
                     console.error(`[AZURE BŁĄD] ❌ Krytyczny błąd wysyłki: ${error.message}`);
                 } finally {
-                    pendingUploads -= 1;
-                    if (stopRequested && pendingUploads === 0) {
-                        finalizeSession(sessionId, sessionChannel, uploadedFiles);
+                    shared.pendingUploads -= 1;
+                    if (shared.stopRequested && shared.pendingUploads === 0) {
+                        finalizeSession(sessionId, shared.sessionChannel, shared.uploadedFiles);
                     }
                 }
             });
@@ -79,18 +79,18 @@ module.exports = {
 
             audioStream.pipe(opusDecoder).pipe(fileStream);
 
-            activeRecordings.set(userId, { audioStream, fileStream, userName, stopTimeout: null });
+            shared.activeRecordings.set(userId, { audioStream, fileStream, userName, stopTimeout: null });
         });
 
         receiver.speaking.on('end', (userId) => {
-            const rec = activeRecordings.get(userId);
+            const rec = shared.activeRecordings.get(userId);
             if (!rec) return;
 
             rec.stopTimeout = setTimeout(() => {
                 console.log(`[CISZA] 🛑 3s u ${rec.userName} -> Zamykam.`);
                 if (rec.audioStream && !rec.audioStream.destroyed) rec.audioStream.destroy();
                 if (rec.fileStream) rec.fileStream.end();
-                activeRecordings.delete(userId);
+                shared.activeRecordings.delete(userId);
             }, 3000);
         });
     }
