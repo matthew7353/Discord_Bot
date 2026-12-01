@@ -81,6 +81,36 @@ module.exports = {
             fs.unlinkSync(filePath);
             console.log(`[LOCAL] 🗑️ Usunięto: ${path.basename(filePath)}`);
         }
+    },
+
+    bar: async function finalizeSession(sessionId, channel, uploadedFiles) {
+        try {
+            // Bez żadnego nagrania orchestrator i tak oznaczy sesję jako "error"
+            // ("Brak plików .pcm") — nie ma sensu płacić za start GPU.
+            if (uploadedFiles === 0) {
+                await channel.send('🔇 Żadne nagranie z tej sesji nie trafiło do chmury — pomijam transkrypcję.');
+                return;
+            }
+            // status.json w formacie oczekiwanym przez orchestrator.py
+            // (find_sessions: status "recorded", sortowanie po created_at).
+            const now = new Date().toISOString();
+            await writeSessionStatus(sessionId, {
+                session_id: sessionId,
+                status: 'recorded',
+                created_at: now,
+                updated_at: now,
+            });
+            await channel.send('📼 Nagranie wysłane do chmury. Uruchamiam job do transkrypcji i notatek — to może potrwać chwilę...');
+            const started = await startProcessingJob();
+            if (!started) {
+                await channel.send('⚠️ Nie udało się uruchomić joba przetwarzającego — sesja czeka w kolejce, uruchom job ręcznie.');
+            }
+            pollSessionCompletion(sessionId, channel);
+        } catch (err) {
+            console.error(`[SESSION BŁĄD] ${err.message}`);
+            await channel.send(`⚠️ Błąd przy finalizowaniu sesji: ${err.message}`)
+                .catch(e => console.error(`[DISCORD BŁĄD] ${e.message}`));
+        }
     }
 }
 
@@ -291,7 +321,7 @@ for (const file of eventFiles) {
 	}
 }
 
-client.on('messageCreate', async (message) => {
+/* client.on('messageCreate', async (message) => {
     if (!message.guild || message.author.bot) return;
 /*
     if (message.content === '!start' || message.content === '!record') {
@@ -378,7 +408,7 @@ client.on('messageCreate', async (message) => {
             }, 3000);
         });
     } 
-*/
+
 
     if (message.content === '!stop') {
         if (currentConnection) {
@@ -404,7 +434,7 @@ client.on('messageCreate', async (message) => {
             }
         }
     }
-});
+}); */
 
 // Bot ma działać bez nadzoru — pojedynczy błąd (np. brak uprawnień do pisania
 // na kanale albo chwilowy problem z Azure) nie może zabić procesu.
