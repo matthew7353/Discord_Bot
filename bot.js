@@ -57,16 +57,7 @@ const client = new Client({
 });
 shared.client = client;
 
-activeRecordings = new Map();
-let currentConnection = null;
 shared.recordingsDir = path.join(__dirname, 'recordings');
-
-// --- SESSION STATE ---
-currentSessionId = null;
-sessionChannel = null;
-pendingUploads = 0;
-uploadedFiles = 0;
-stopRequested = false;
 
 if (!fs.existsSync(shared.recordingsDir)) fs.mkdirSync(shared.recordingsDir, { recursive: true });
 
@@ -174,36 +165,6 @@ async function startProcessingJob() {
 
 // ---------- Session lifecycle ----------
 
-async function finalizeSession(sessionId, channel, uploadedFiles) {
-    try {
-        // Bez żadnego nagrania orchestrator i tak oznaczy sesję jako "error"
-        // ("Brak plików .pcm") — nie ma sensu płacić za start GPU.
-        if (uploadedFiles === 0) {
-            await channel.send('🔇 Żadne nagranie z tej sesji nie trafiło do chmury — pomijam transkrypcję.');
-            return;
-        }
-        // status.json w formacie oczekiwanym przez orchestrator.py
-        // (find_sessions: status "recorded", sortowanie po created_at).
-        const now = new Date().toISOString();
-        await writeSessionStatus(sessionId, {
-            session_id: sessionId,
-            status: 'recorded',
-            created_at: now,
-            updated_at: now,
-        });
-        await channel.send('📼 Nagranie wysłane do chmury. Uruchamiam job do transkrypcji i notatek — to może potrwać chwilę...');
-        const started = await startProcessingJob();
-        if (!started) {
-            await channel.send('⚠️ Nie udało się uruchomić joba przetwarzającego — sesja czeka w kolejce, uruchom job ręcznie.');
-        }
-        pollSessionCompletion(sessionId, channel);
-    } catch (err) {
-        console.error(`[SESSION BŁĄD] ${err.message}`);
-        await channel.send(`⚠️ Błąd przy finalizowaniu sesji: ${err.message}`)
-            .catch(e => console.error(`[DISCORD BŁĄD] ${e.message}`));
-    }
-}
-
 function pollSessionCompletion(sessionId, channel) {
     const startedAt = Date.now();
     let lastJobCheck = Date.now();
@@ -279,11 +240,6 @@ function pollSessionCompletion(sessionId, channel) {
 
 // ---------- Discord events ----------
 
-//client.once('ready', () => {
-//    console.log(`✅ Zalogowano jako: ${client.user.tag}`);
-//    console.log(`☁️ Azure gotowy.`);
-//});
-
 client.commands = new Collection();
 
 // -------- Adding commands to client --------
@@ -320,121 +276,6 @@ for (const file of eventFiles) {
 		client.on(event.name, (...args) => event.execute(...args));
 	}
 }
-
-/* client.on('messageCreate', async (message) => {
-    if (!message.guild || message.author.bot) return;
-/*
-    if (message.content === '!start' || message.content === '!record') {
-        const voiceChannel = message.member.voice.channel;
-        if (!voiceChannel) return message.reply('Wejdź na kanał głosowy!');
-
-        currentSessionId = Date.now().toString();
-        sessionChannel = message.channel;
-        pendingUploads = 0;
-        uploadedFiles = 0;
-        stopRequested = false;
-
-        currentConnection = joinVoiceChannel({
-            channelId: voiceChannel.id,
-            guildId: message.guild.id,
-            adapterCreator: message.guild.voiceAdapterCreator,
-            selfDeaf: false,
-        });
-        currentConnection.on('error', (err) => console.error(`[VOICE BŁĄD] ${err.message}`));
-
-        message.reply(`🎤 Nasłuchuję na **${voiceChannel.name}**. (sesja: ${currentSessionId})`);
-
-        const receiver = currentConnection.receiver;
-
-        receiver.speaking.on('start', (userId) => {
-            if (activeRecordings.has(userId)) {
-                const existing = activeRecordings.get(userId);
-                if (existing.stopTimeout) clearTimeout(existing.stopTimeout);
-                return;
-            }
-
-            const user = client.users.cache.get(userId);
-            // transcribe.py parsuje nazwę jako audio_<user>_<timestamp>.pcm (split po "_"),
-            // więc nick nie może zawierać "_" ani znaków niebezpiecznych w ścieżce.
-            const userName = (user ? user.username : userId).replace(/[^A-Za-z0-9.-]/g, '-');
-
-            const sessionId = currentSessionId;
-            const timestamp = Date.now();
-            const localFilename = path.join(recordingsDir, `audio_${userName}_${timestamp}.pcm`);
-            const blobName = `sessions/${sessionId}/audio_${userName}_${timestamp}.pcm`;
-
-            console.log(`[START] 🎙️ Nagrywanie dla: ${userName}`);
-
-            pendingUploads += 1;
-
-            const fileStream = fs.createWriteStream(localFilename);
-            // Bez tego handlera błąd zapisu (np. write after end) wywaliłby cały proces.
-            fileStream.on('error', (err) => console.error(`[PLIK BŁĄD] ${path.basename(localFilename)}: ${err.message}`));
-
-            fileStream.on('finish', async () => {
-                try {
-                    await uploadFileToAzure(localFilename, blobName);
-                    uploadedFiles += 1;
-                } catch (error) {
-                    console.error(`[AZURE BŁĄD] ❌ Krytyczny błąd wysyłki: ${error.message}`);
-                } finally {
-                    pendingUploads -= 1;
-                    if (stopRequested && pendingUploads === 0) {
-                        finalizeSession(sessionId, sessionChannel, uploadedFiles);
-                    }
-                }
-            });
-
-            const audioStream = receiver.subscribe(userId, { end: { behavior: EndBehaviorType.Manual } });
-            const opusDecoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
-
-            audioStream.on('error', (err) => console.error(`[Audio BŁĄD]: ${err.message}`));
-            opusDecoder.on('error', (err) => console.error(`[Decoder BŁĄD]: ${err.message}`));
-
-            audioStream.pipe(opusDecoder).pipe(fileStream);
-
-            activeRecordings.set(userId, { audioStream, fileStream, userName, stopTimeout: null });
-        });
-
-        receiver.speaking.on('end', (userId) => {
-            const rec = activeRecordings.get(userId);
-            if (!rec) return;
-
-            rec.stopTimeout = setTimeout(() => {
-                console.log(`[CISZA] 🛑 3s u ${rec.userName} -> Zamykam.`);
-                if (rec.audioStream && !rec.audioStream.destroyed) rec.audioStream.destroy();
-                if (rec.fileStream) rec.fileStream.end();
-                activeRecordings.delete(userId);
-            }, 3000);
-        });
-    } 
-
-
-    if (message.content === '!stop') {
-        if (currentConnection) {
-            stopRequested = true;
-            const sessionId = currentSessionId;
-            const channel = sessionChannel;
-
-            activeRecordings.forEach((rec) => {
-                if (rec.stopTimeout) clearTimeout(rec.stopTimeout);
-                if (rec.audioStream && !rec.audioStream.destroyed) rec.audioStream.destroy();
-                if (rec.fileStream) rec.fileStream.end();
-            });
-            activeRecordings.clear();
-            currentConnection.destroy();
-            currentConnection = null;
-
-            message.reply('⏹️ Rozłączono. Kończę wysyłkę plików...');
-
-            // If every file already finished uploading, finalize immediately.
-            // Otherwise the last fileStream 'finish' handler will do it.
-            if (pendingUploads === 0) {
-                finalizeSession(sessionId, channel, uploadedFiles);
-            }
-        }
-    }
-}); */
 
 // Bot ma działać bez nadzoru — pojedynczy błąd (np. brak uprawnień do pisania
 // na kanale albo chwilowy problem z Azure) nie może zabić procesu.
