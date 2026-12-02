@@ -1,0 +1,10 @@
+{
+    "polling": {
+        "poll_interval_s": 20,
+        "poll_timeout_h": 12,
+        "job_check_interval_h": 5,
+        "max_job_restarts": 2,
+        "pending_statuses": ["recorded", "processing", "transcribed"],
+        "active_execution_states": ["Running", "Processing"]
+    }
+}
